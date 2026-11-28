@@ -40,6 +40,11 @@ function timeAgo(iso?: string): string {
 /** 按错误特征给出解决建议 */
 function suggestion(msg?: string): string {
   if (!msg) return '抓取失败，请稍后重试'
+  // 服务端判脏的订阅：不是抓取出错，而是这条订阅本身修不好，只能重新订阅（见
+  // hono-server 的 couchdb/subscription-doc.ts）。文案由服务端给，这里按关键词分流。
+  if (/重新订阅/.test(msg)) {
+    return '这条订阅的服务端数据已损坏，抓取不会自动恢复：请取消订阅后重新添加该地址。'
+  }
   if (/ETIMEDOUT|ENETUNREACH|EAI_AGAIN|ECONNREFUSED|timeout|timed out/i.test(msg)) {
     return '目标站点网络不可达（可能是被墙或服务异常）。请检查服务器网络或抓取代理（RSS_FETCH_PROXY）配置，或稍后重试。'
   }

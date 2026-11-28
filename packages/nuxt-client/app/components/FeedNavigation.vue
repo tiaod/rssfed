@@ -170,7 +170,8 @@ async function addFeed() {
     // 源没给标题时退回 URL，避免订阅列表里出现空标题
     const feedTitle = discovered.title ?? url
     // 2. 在本地 PouchDB 写入订阅关系（自动同步到远端，出现在侧边栏）。
-    //    url 必须带上：服务端就靠它抓取（feedId 是 url 的哈希，不可逆）
+    //    url 必须带上：服务端抓取就靠它
+    //    feedId 用服务端给的：已订过就是现有那条的 id，否则是新生成的随机 id
     await pouch.addSubscription(feedId, {
       url: discovered.url ?? url,
       title: feedTitle,

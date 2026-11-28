@@ -242,6 +242,8 @@ interface StateDoc {
   image?: string
   category?: string
   createdAt?: string
+  /** subscription 文档：抓取地址（服务端调度的唯一依据；也是按 url 去重的键） */
+  url?: string
   /** subscription 文档：订阅类型（默认 feed） */
   kind?: 'feed' | 'bot'
   /**
@@ -2763,18 +2765,27 @@ export function usePouchDb() {
   /**
    * 添加订阅（写入本地 PouchDB，自动同步到远端 CouchDB）。
    *
-   * **`url` 必须带上**：服务端抓取时就靠它（`feedId` 是 url 的哈希，不可逆），
-   * 没有 url 的订阅文档会被调度判成脏数据直接跳过（见 hono-server 的
-   * couchdb/subscription-doc.ts）。服务端在 `POST /api/feeds/discover` 的响应里给了它。
+   * **`url` 必须带上**：服务端抓取时就靠它，没有 url 的订阅文档会被调度判成脏数据
+   * 直接跳过（见 hono-server 的 couchdb/subscription-doc.ts）。服务端在
+   * `POST /api/feeds/discover` 的响应里给了它。
+   *
+   * **按 url 去重**：`feedId` 现在是随机的，服务端只能拿**它库里已有的**订阅去重。
+   * 本地若还有一条同地址的订阅尚未同步上去（离线加的、或同步还没跑完），服务端会认为
+   * 「没订过」并给一个新 id —— 那样同一个源就会变成两条订阅。所以写之前先在本地查一遍，
+   * 有就直接用本地那条的 id。
    */
   async function addSubscription(feedId: string, info: { url: string, title: string, siteUrl?: string, description?: string, image?: string }, category?: string) {
     const stateDb = await getUserDb()
+    const wanted = info.url.trim()
+    const existingId = await findSubscriptionIdByUrl(wanted)
+    // 已经订过同一个地址：幂等返回，别造第二条（也不 bump 版本，免得白白重渲染侧边栏）
+    if (existingId) return
     await stateDb.put({
       _id: `subscription:${feedId}`,
       type: 'subscription',
       feedId,
       // 抓取地址：服务端调度的唯一依据
-      url: info.url,
+      url: wanted,
       title: info.title,
       siteUrl: info.siteUrl,
       description: info.description,
@@ -2785,6 +2796,29 @@ export function usePouchDb() {
     pouchState.subscriptionsVersion.value += 1
     // 新订阅的库名还不在代理寻址缓存里，失效后下次同步重新取
     invalidateTargets()
+  }
+
+  /**
+   * 在本地订阅里按地址找那条订阅的 id（没有则返回 null）。
+   *
+   * feedId 随机之后，url 是唯一能用来判「这个源订过没有」的键 —— 服务端只能看到
+   * 已经同步上去的部分，所以本地这一层必须自己查（见 addSubscription 的说明）。
+   */
+  async function findSubscriptionIdByUrl(url: string): Promise<string | null> {
+    const wanted = url.trim()
+    if (!wanted) return null
+    const stateDb = await getUserDb()
+    const result = await stateDb.allDocs({
+      include_docs: true,
+      startkey: 'subscription:',
+      endkey: 'subscription:\uffff'
+    })
+    for (const row of result.rows) {
+      const doc = row.doc as unknown as StateDoc | undefined
+      if (!doc || doc.type !== 'subscription' || doc.kind === 'bot') continue
+      if (doc.url?.trim() === wanted && doc.feedId) return doc.feedId
+    }
+    return null
   }
 
   /**

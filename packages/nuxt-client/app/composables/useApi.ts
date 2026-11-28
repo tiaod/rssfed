@@ -41,7 +41,8 @@ export function useApi() {
       /**
        * 解析并校验一个源（**不写订阅**）。
        *
-       * 返回的 `url` 要原样写进订阅文档 —— 服务端抓取靠它（feedId 是 url 的哈希，不可逆）。
+       * 返回的 `url` 要原样写进订阅文档 —— 服务端抓取靠它。
+       * 返回的 `feedId` 已订过就是现有那条的 id，否则是新生成的随机 id（按 url 去重）。
        */
       discover: (url: string) => apiFetch<{
         feedId: string
@@ -69,9 +70,14 @@ export function useApi() {
         `${base}/api/feeds/subscriptions/${encodeURIComponent(feedId)}`,
         { method: 'DELETE' }
       ),
-      /** 改一条订阅（仅显示名与分组；换源请重新订阅） */
-      updateSubscription: (feedId: string, body: { title?: string, category?: string }) =>
-        apiFetch<{ ok: true }>(
+      /**
+       * 改一条订阅：显示名 / 分组 / **抓取地址**。
+       *
+       * 地址能不能访问由抓取前的 SSRF 闸门判断；这个接口只负责把新地址写进订阅文档，
+       * 并触发一次抓取，好让「换过去抓不到」立刻暴露。
+       */
+      updateSubscription: (feedId: string, body: { title?: string, category?: string, url?: string }) =>
+        apiFetch<{ ok: true, url?: string }>(
           `${base}/api/feeds/subscriptions/${encodeURIComponent(feedId)}`,
           { method: 'PATCH', body }
         ),

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useClipboard } from '@vueuse/core'
 import { LIST_VIEW_OPTIONS, type ListView } from '~/utils/listViews'
 
@@ -14,11 +14,13 @@ export interface EditableSubscription {
   /** 该订阅源的默认视图（未设置为 undefined = 跟随分组 / 全局） */
   view?: ListView
   /**
-   * 订阅源地址，**只读展示**：RSS/Atom 订阅是抓取地址（FeedDoc / 注册表），
-   * bot 订阅没有 RSS 地址，这里放它的联邦地址 `@用户名@域名`（见 utils/botHandle）。
+   * 订阅源地址：RSS/Atom 订阅是**可改的抓取地址**；
+   * bot 订阅没有 RSS 地址，这里放它的联邦地址 `@用户名@域名`（见 utils/botHandle），只读。
    * 取不到时（离线且本地没有 FeedDoc）不渲染这一行。
    */
   feedUrl?: string
+  /** 订阅类型：bot 订阅的地址只读（联邦身份不是可改的抓取目标） */
+  kind?: 'feed' | 'bot'
 }
 
 const props = defineProps<{ subscription: EditableSubscription | null }>()
@@ -28,11 +30,12 @@ const emit = defineEmits<{
 }>()
 
 const pouch = usePouchDb()
+const api = useApi()
 const toast = useToast()
 
 /**
- * 地址是禁用输入框（改地址只能取消订阅后重新添加），复制按钮嵌在输入框内部 —— 单行框装不下
- * 长地址，手选又选不中，复制按钮是唯一的复制入口（Nuxt UI 的 #trailing 用法，
+ * 复制按钮嵌在地址输入框内部 —— 单行框装不下长地址，手选又选不中，
+ * 复制按钮是唯一的复制入口（Nuxt UI 的 #trailing 用法，
  * 见 https://ui.nuxt.com/docs/components/input#with-copy-button）。
  *
  * 复制成功的反馈做在按钮自己身上：图标换成 √ 并转成 success 色，两秒后收回
@@ -67,13 +70,88 @@ const viewOptions = [
   ...LIST_VIEW_OPTIONS
 ]
 
-const form = ref<{ title: string, category: string, view: ViewChoice }>({
+const form = ref<{ title: string, category: string, view: ViewChoice, url: string }>({
   title: '',
   category: '',
-  view: INHERIT_VIEW
+  view: INHERIT_VIEW,
+  url: ''
 })
 const saving = ref(false)
 const formError = ref<string | null>(null)
+
+/** bot 订阅的地址是联邦身份，不是可改的抓取目标 */
+const urlReadonly = computed(() => props.subscription?.kind === 'bot')
+
+/**
+ * 地址改过没有（只有 feed 订阅有意义）。
+ *
+ * **清空也算改过**：不能把空串当成"没改"直接跳过校验 —— 那会让用户清掉地址后保存成功，
+ * 而服务端把它当成「没有抓取地址」的脏订阅（详见 parseSubscription 的 missing-url）。
+ * 空值由 `checkUrl` 负责报错。
+ */
+const urlChanged = computed(() => {
+  const sub = props.subscription
+  if (!sub || urlReadonly.value) return false
+  return form.value.url.trim() !== (sub.feedUrl ?? '').trim()
+})
+
+/**
+ * 地址校验状态 —— **只在点保存时才有内容**。
+ *
+ * 校验的唯一时机是「点保存」（见 `save`）：改地址要真的解析一次目标站点
+ * （`/discover`，顺带过 SSRF 闸门），那是个网络请求，不该在打字或失焦时偷偷发。
+ *
+ * 所以这里没有输入即校验、也没有失焦校验：
+ *   - `checking`：保存点下去的这段时间里按钮转圈；
+ *   - `error`：校验没过，原因显示在输入框下面，弹窗不关、什么都不写。
+ * 校验通过就直接保存 —— 失败才留在这里。
+ */
+const urlCheck = ref<{ checking: boolean, error: string | null }>({ checking: false, error: null })
+
+/** 每次校验递增，用来丢弃过期响应（连点保存、或保存期间又改了地址） */
+let checkSeq = 0
+
+function resetUrlCheck() {
+  checkSeq += 1
+  urlCheck.value = { checking: false, error: null }
+}
+
+/**
+ * 校验当前地址，返回「能不能用它去保存」。
+ *
+ * 地址没改过 → 直接放行（不需要网络）。改过 → 必须验一次。
+ * 离线时这个请求会失败，于是地址改不了 —— 这是有意的：换地址必须由服务端确认，
+ * 连不上的时候没法确认。
+ */
+async function checkUrl(): Promise<{ ok: true, url: string } | { ok: false }> {
+  const url = form.value.url.trim()
+
+  if (!url) {
+    urlCheck.value = { checking: false, error: '地址不能为空' }
+    return { ok: false }
+  }
+
+  checkSeq += 1
+  const seq = checkSeq
+  urlCheck.value = { checking: true, error: null }
+
+  try {
+    const discovered = await api.feeds.discover(url)
+    if (seq !== checkSeq) return { ok: false }
+    urlCheck.value = { checking: false, error: null }
+    // 用服务端规范化后的地址去保存，与它实际抓取的是同一个串
+    return { ok: true, url: discovered.url ?? url }
+  } catch (e) {
+    if (seq !== checkSeq) return { ok: false }
+    const err = e as { data?: { error?: string }, message?: string }
+    urlCheck.value = {
+      checking: false,
+      // 离线也会走到这里：把「连不上」和「地址被拒」都如实说出来
+      error: err.data?.error ?? err.message ?? '地址校验失败'
+    }
+    return { ok: false }
+  }
+}
 
 // 弹窗打开时初始化表单
 watch(() => props.subscription, (sub) => {
@@ -81,28 +159,61 @@ watch(() => props.subscription, (sub) => {
     form.value = {
       title: sub.title ?? '',
       category: sub.category ?? '',
-      view: sub.view ?? INHERIT_VIEW
+      view: sub.view ?? INHERIT_VIEW,
+      url: sub.feedUrl ?? ''
     }
     formError.value = null
+    resetUrlCheck()
   }
 }, { immediate: true })
 
+// 用户一改地址，就把上一次的校验结论清掉（那个结论对应的是旧地址，留着会误导）
+watch(() => form.value.url, () => {
+  if (urlCheck.value.error || urlCheck.value.checking) resetUrlCheck()
+})
+
+onBeforeUnmount(() => {
+  checkSeq += 1
+})
+
 async function save() {
-  if (!props.subscription) return
-  saving.value = true
+  const sub = props.subscription
+  if (!sub) return
   formError.value = null
   try {
-    await pouch.updateSubscription(props.subscription.feedId, {
+    let nextUrl = sub.feedUrl
+
+    if (urlChanged.value) {
+      // 点保存才开始校验：改地址意味着真的去解析目标站点，只有这一步能确认地址可用。
+      // 校验没过就停在这里 —— 弹窗不关、什么都不写，原因显示在地址框下面。
+      const checked = await checkUrl()
+      if (!checked.ok) return
+      // 用服务端规范化后的地址去保存（与它实际抓的是同一个串）。服务端换完会立刻抓一次，
+      // 好让「抓不到」当场暴露。
+      const result = await api.feeds.updateSubscription(sub.feedId, { url: checked.url })
+      nextUrl = result.url ?? checked.url
+    }
+
+    saving.value = true
+
+    // 名字 / 分类 / 默认视图是本地的（离线也能改），与服务端那次 PATCH 分开写
+    await pouch.updateSubscription(sub.feedId, {
       title: form.value.title.trim() || undefined,
       category: form.value.category.trim() || undefined,
       // null 是「清除该订阅源的默认视图」：页面回退到分组 / 全局默认
       view: form.value.view === INHERIT_VIEW ? null : form.value.view
     })
-    toast.add({ title: '已保存', description: props.subscription.title, color: 'success' })
-    emit('saved', props.subscription)
+
+    toast.add({
+      title: '已保存',
+      description: urlChanged.value ? `${sub.title}：地址已更新，正在重新抓取` : sub.title,
+      color: 'success'
+    })
+    emit('saved', { ...sub, title: form.value.title, category: form.value.category, feedUrl: nextUrl })
   } catch (e) {
-    const err = e as { message?: string }
-    formError.value = err.message ?? '保存失败'
+    // 保存失败（离线 / 服务端拒绝）就落在这里：保留弹窗，让用户改完再存
+    const err = e as { data?: { error?: string }, message?: string }
+    formError.value = err.data?.error ?? err.message ?? '保存失败'
   } finally {
     saving.value = false
   }
@@ -129,23 +240,25 @@ async function save() {
         </UFormField>
 
         <!--
-          订阅源地址：禁用输入框（灰底灰字，一看就不能改），地址本身由订阅时确定 ——
-          改地址只能取消订阅后重新添加（后端是按地址建抓取任务的）。
+          订阅源地址：feed 订阅可改（改的是抓取目标，条目与已读状态不受影响 —— feedId 是
+          随机标识、与地址无关）；bot 订阅只读（那是联邦身份，不是能换的抓取目标）。
+          改了地址会立刻预检（/discover 真解析一次），没验过不让保存。
           复制按钮走 Nuxt UI 官方的 #trailing 用法；trailing 让输入框右侧留出按钮的位置，
           输入框自身再挂 title，长地址被截断时悬停仍能看全。
         -->
         <UFormField
           v-if="subscription?.feedUrl"
           label="订阅源地址"
-          description="由订阅时确定，不可修改"
+          :description="urlReadonly ? 'Bot 的联邦地址，不可修改' : '保存时会校验地址，通过后立即重新抓取；已读与收藏保留'"
         >
           <UInput
-            :model-value="subscription.feedUrl"
-            disabled
+            :model-value="urlReadonly ? subscription.feedUrl : form.url"
+            :disabled="urlReadonly"
             trailing
             class="w-full"
             :title="subscription.feedUrl"
             :ui="{ trailing: 'pe-0.5' }"
+            @update:model-value="(v: string) => { if (!urlReadonly) form.url = v }"
           >
             <template #trailing>
               <UTooltip
@@ -163,6 +276,21 @@ async function save() {
               </UTooltip>
             </template>
           </UInput>
+
+          <!--
+            校验只在点保存时发生，所以这里没有「输入中/失焦」的提示：
+            平时什么都不显示，只有保存时校验没过才冒出一条原因。
+          -->
+          <p
+            v-if="urlCheck.error"
+            class="mt-1.5 flex items-start gap-1.5 text-xs text-red-500"
+          >
+            <UIcon
+              name="i-lucide-circle-alert"
+              class="mt-0.5 size-3.5 shrink-0"
+            />
+            <span class="min-w-0 break-all">{{ urlCheck.error }}</span>
+          </p>
         </UFormField>
 
         <UFormField label="分类">

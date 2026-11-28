@@ -91,6 +91,8 @@ export interface FeedSubscriptionItem {
   view?: ListView
   /** 抓取地址（RSS/Atom）；bot 订阅没有 RSS 地址，用 preferredUsername 拼联邦地址展示 */
   feedUrl?: string
+  /** 订阅类型：feed 的地址可改（抓取目标），bot 的地址是联邦身份、只读 */
+  kind?: 'feed' | 'bot'
   /** bot 订阅的联邦用户名：前端据此拼 `@用户名@域名`（见 utils/botHandle） */
   preferredUsername?: string
 }

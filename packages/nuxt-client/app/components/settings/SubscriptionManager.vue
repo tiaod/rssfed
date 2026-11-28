@@ -93,6 +93,8 @@ const editingItem = ref<FeedSubscriptionItem | null>(null)
 async function openEdit(sub: FeedSubscriptionItem) {
   editingItem.value = {
     ...sub,
+    // 弹窗据此判断地址能不能改：bot 的联邦地址只读，feed 的抓取地址可改
+    kind: sub.kind === 'bot' ? 'bot' : 'feed',
     feedUrl: sub.feedUrl ?? (await pouch.getFeedUrl(sub.feedId)) ?? undefined
   }
 }
