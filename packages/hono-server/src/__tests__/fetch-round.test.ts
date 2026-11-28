@@ -26,9 +26,19 @@ describe("createFetchRoundBook", () => {
 
     const settled = book.settle(KEY, 1_250)
     expect(settled).toEqual({
-      round: { sources: 129, due: 3, newEntries: 6, trimmedEntries: 2, failures: 1 },
+      round: { sources: 129, due: 3, dirty: 0, newEntries: 6, trimmedEntries: 2, failures: 1 },
       ms: 250
     })
+  })
+
+  it("脏订阅数只在调度时定得下来（它不产生 job，job 侧回填不了）", () => {
+    book.begin(KEY, { sources: 10, due: 1, dirty: 3 })
+    expect(book.settle(KEY)!.round.dirty).toBe(3)
+  })
+
+  it("不传 dirty 时按 0 处理（老调用点不必改）", () => {
+    book.begin(KEY, { sources: 10, due: 1 })
+    expect(book.settle(KEY)!.round.dirty).toBe(0)
   })
 
   it("结算后就清空：同一轮不会被记两遍", () => {
@@ -65,7 +75,7 @@ describe("createFetchRoundBook", () => {
   it("空转轮次也能结算（due=0 是一轮，不是「没有跑」）", () => {
     book.begin(KEY, { sources: 42, due: 0 })
     expect(book.settle(KEY)!.round).toEqual({
-      sources: 42, due: 0, newEntries: 0, trimmedEntries: 0, failures: 0
+      sources: 42, due: 0, dirty: 0, newEntries: 0, trimmedEntries: 0, failures: 0
     })
   })
 

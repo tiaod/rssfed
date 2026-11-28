@@ -68,15 +68,19 @@ export interface TimelineHeartbeat {
 /**
  * 一轮抓取的结论（给同步日志看）。
  *
- * 没有复制、没有脏源判定，所以统计的是**抓取**的结果：多少个源到期、新增多少条、
- * 裁掉多少、失败多少。`sources` / `due` 来自调度，其余三项由这一轮的 job 回填
- * （见 `workers/fetch-round.ts`）。
+ * 统计的是**抓取**的结果：多少个源到期、新增多少条、裁掉多少、失败多少。`sources` / `due` /
+ * `dirty` 来自调度，其余三项由这一轮的 job 回填（见 `workers/fetch-round.ts`）。
+ *
+ * `dirty` 单独一列而没并进 `failures`：失败的源是「抓过了但没成」，下轮会自动重试；
+ * 脏订阅是「根本没进队列」，不会自愈，只能由用户重新订阅 —— 两者的处置完全不同。
  */
 export interface FetchRoundSummary {
   /** 本轮检查的订阅源总数 */
   sources: number
   /** 判出来要抓的源数 */
   due: number
+  /** 被判脏、因此没抓的订阅数（文档缺 url / 地址与编号不一致） */
+  dirty: number
   /** 真正写进库的新条目数 */
   newEntries: number
   /** 裁掉的过期条目数 */
@@ -85,7 +89,12 @@ export interface FetchRoundSummary {
   failures: number
 }
 
-/** 这一轮是否"干了活"（决定心跳清零与否）—— 纯函数，便于单测 */
+/**
+ * 这一轮是否"干了活"（决定心跳清零与否）—— 纯函数，便于单测。
+ *
+ * `dirty` **不算干了活**：脏订阅是一类持续状态，不是本轮发生的事件。算进来的话，
+ * 只要有一条坏文档，`quietRounds` 就永远回到 0，「服务端是不是还在跑」这个信号就废了。
+ */
 export function isRoundMeaningful(round: FetchRoundSummary): boolean {
   return round.due > 0 || round.newEntries > 0 || round.trimmedEntries > 0 || round.failures > 0
 }
@@ -97,14 +106,16 @@ export function describeRound(round: FetchRoundSummary, ms: number): string {
   if (round.newEntries > 0) parts.push(`新增 ${round.newEntries} 条`)
   if (round.trimmedEntries > 0) parts.push(`裁剪 ${round.trimmedEntries} 条`)
   if (round.failures > 0) parts.push(`${round.failures} 个源失败`)
+  if (round.dirty > 0) parts.push(`${round.dirty} 条订阅需重新订阅`)
   const detail = parts.length > 0 ? parts.join("；") : "无需抓取"
   return `抓取：订阅 ${round.sources} 个源，${detail}（${ms}ms）`
 }
 
 /** 合并后的描述：「连续 3 轮，共 15 个源到期」/「连续 5 轮无需抓取」 */
-function describeMergedRound(rounds: number, due: number, sources: number, failures: number): string {
+function describeMergedRound(rounds: number, due: number, sources: number, failures: number, dirty: number): string {
   const parts = [due > 0 ? `连续 ${rounds} 轮，共 ${due} 个源到期` : `连续 ${rounds} 轮无需抓取`]
   if (failures > 0) parts.push(`累计 ${failures} 个源失败`)
+  if (dirty > 0) parts.push(`${dirty} 条订阅需重新订阅`)
   return `抓取：订阅 ${sources} 个源，${parts.join("；")}`
 }
 
@@ -140,6 +151,7 @@ export async function recordFetchRound(input: {
     await db.insert(timelineEvents).values({
       userId,
       kind: "fetch",
+      // 脏订阅只是「需要用户动手」，不是抓取出错：用 warn 会把它和真正的抓取失败混在一起
       level: round.failures > 0 ? "warn" : "info",
       message: describeRound(round, ms),
       data: { ...round, rounds: 1, ms },
@@ -169,14 +181,18 @@ async function mergeIntoPreviousRound(userId: string, round: FetchRoundSummary):
   const newEntries = (data.newEntries ?? 0) + round.newEntries
   const trimmedEntries = (data.trimmedEntries ?? 0) + round.trimmedEntries
   const failures = (data.failures ?? 0) + round.failures
+  // 脏订阅取**最新一轮的值**而不是累加：它是"现在有几条坏着"的存量，
+  // 同一批坏文档会在每一轮里重复计数，累加会把 1 条写成 10 条
+  const dirty = round.dirty
   await db.update(timelineEvents).set({
     // 时间取"最近一轮"；排序按 at 走，合并行会浮到最上面
     at: new Date(),
     level: failures > 0 ? "warn" : "info",
-    message: describeMergedRound(rounds, due, round.sources, failures),
+    message: describeMergedRound(rounds, due, round.sources, failures, dirty),
     data: {
       sources: round.sources,
       due,
+      dirty,
       newEntries,
       trimmedEntries,
       failures,

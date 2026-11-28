@@ -2,7 +2,6 @@ import crypto from "node:crypto"
 import type { DocumentScope } from "nano"
 import { createCouchDb, ensureBotDatabase, ensureTimelineDatabase } from "../couchdb/client"
 import { feedDocId } from "../couchdb/doc-ids"
-import { deriveFeedId } from "../couchdb/subscription-doc"
 import {
   DEFAULT_SOURCE_RETENTION_ENTRIES,
   trimOwnerFeedToLatestN,
@@ -50,7 +49,12 @@ export interface FetchOwnerFeedInput {
   owner: OwnerRef
   /** 抓取地址（不可信输入，内部会过 SSRF 闸门） */
   url: string
-  /** 源 id，必须等于 `deriveFeedId(url)`；不一致直接判脏（见 subscription-doc.ts） */
+  /**
+   * 源 id（**不透明标识**，只用来拼 `feed:` / `entry:{feedId}:` 文档 id）。
+   *
+   * 它不再由 url 推导，所以这里没有「必须等于 url 的哈希」这种校验了 —— 形状合法性
+   * 在 `parseSubscription` 里已经把过关（调度只会把过了 `parseSubscription` 的源交进来）。
+   */
   feedId: string
   /** 展示名兜底（订阅文档里的 title；FeedDoc 用解析结果覆盖） */
   title?: string
@@ -65,8 +69,8 @@ export interface FetchOwnerFeedInput {
 export interface FetchOwnerFeedResult {
   owner: OwnerRef
   feedId: string
-  /** 跳过（暂停/脏文档），不写库不抓网 */
-  skipped?: "paused" | "feed-id-mismatch"
+  /** 跳过（暂停），不写库不抓网 */
+  skipped?: "paused"
   /** 内容没变（304 或缓存命中且 ETag 相同），没写任何条目 */
   notModified?: boolean
   /** 本次真正写入的新条目数 */
@@ -207,11 +211,6 @@ export async function fetchOwnerFeed(input: FetchOwnerFeedInput): Promise<FetchO
 
   if (input.paused) {
     return { owner, feedId, skipped: "paused", newEntries: 0, trimmed: 0, networkFetch: false, elapsedMs: 0 }
-  }
-  // feedId 与 url 不一致 = 订阅文档被写坏了（客户端可写）。按 url 重新派生但**拒绝写入**：
-  // 否则条目会以错误的 id 前缀落库，下次按正确 id 派生时读不到、永远重复写。
-  if (deriveFeedId(url) !== feedId) {
-    return { owner, feedId, skipped: "feed-id-mismatch", newEntries: 0, trimmed: 0, networkFetch: false, elapsedMs: 0 }
   }
 
   const store = await resolveOwnerStore(owner)

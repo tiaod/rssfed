@@ -139,10 +139,14 @@
 
 ### 约 1/64 的源「订阅在、队列在跑、这个源永远抓不动」：feedId 以下划线开头
 
+> **新数据不会再发生**：feedId 已改为随机生成（小写字母+数字，不含 `_`），见
+> [`subscription-doc.ts`](../packages/hono-server/src/couchdb/subscription-doc.ts) 的 `generateFeedId`。
+> 但**存量订阅还在用旧的 base64url id**，所以下面这套前缀逻辑必须保留，删了那批源会立刻复发。
+
 - **现象**：这个源每次抓取都失败（`_local/schedule` 里 `errorStreak` 一直涨），
   用户库里的条目与 FeedDoc 都不会更新。
-- **原因**：feedId 由 `sha256(url).base64url.slice(0, 16)` 派生，base64url 字母表含 `_`，于是约 1/64 的源
-  feedId 以 `_` 开头，而 CouchDB **保留** `_` 开头的文档 id：
+- **原因**：存量 feedId 由 `sha256(url).base64url.slice(0, 16)` 派生，base64url 字母表含 `_`，
+  于是约 1/64 的源 feedId 以 `_` 开头，而 CouchDB **保留** `_` 开头的文档 id：
   ```
   Error: Only reserved document ids may start with underscore.
   ```
@@ -184,11 +188,19 @@
 
   | 闸门 | 判据 | 怎么查 |
   | --- | --- | --- |
-  | ① 订阅文档有效 | 有 `url` 且 `feedId === sha256(url)` 截断 | 用户库里的 `subscription:<feedId>`；日志里 `[Fetch] 跳过脏订阅` |
+  | ① 订阅文档有效 | 有 `url`，且 `feedId` 形状合法（字母数字，可含 `-`/`_`） | 用户库里的 `subscription:<feedId>`；日志里 `[Fetch] 跳过脏订阅`；**同步日志里会写「N 条订阅需重新订阅」** |
   | ② 该源到期了 | `_local/schedule` 里的 `lastFetchedAt` + 自适应间隔 | `GET /<user-timeline 库>/_local/schedule` |
   | ③ 抓取真的成功了 | 条目数 > 0，且没被保留策略立刻裁掉 | 日志 `[Fetch] ... 新增=N 裁剪=M`；`by-feed-date` 视图 |
 
   最多人踩的是 ①：**重构前写入的订阅文档没有 `url`**，调度读到直接跳过。
+  另一个来源是 `feedId` 形状非法（含 `/`、`:`、空白或超长）—— 它会进文档 id，
+  客户端改过本地 PouchDB 就能写出这种文档。
+  这些订阅在**订阅管理页显示为「错误」并说明原因**，同步日志的每轮结论里也会带
+  「N 条订阅需重新订阅」，不是静默少抓。
+
+  > `feedId` 现在是**随机的**、与 url 无关，所以「id 和地址对不上」不再是错误。
+  > 要查的只有「有没有 url」和「id 形状」。换地址直接在编辑弹窗里改即可，
+  > 条目与已读状态原地保留。
 - **诊断**：
   ```bash
   # 订阅文档有没有 url（输出为空 = 老订阅，必须重新订阅）
@@ -228,14 +240,14 @@
 
 | 想做的事 | 新入口 |
 | --- | --- |
-| 改显示名 / 分组 | `PATCH /api/feeds/subscriptions/:feedId`（或前端「编辑订阅」弹窗） |
+| 改显示名 / 分组 / **抓取地址** | `PATCH /api/feeds/subscriptions/:feedId`（或前端「编辑订阅」弹窗） |
 | 暂停 / 恢复抓取 | `POST /api/feeds/subscriptions/:feedId/{pause,resume}` |
 | 立即重抓 | `POST /api/feeds/subscriptions/:feedId/refetch` |
 | 退订 | `DELETE /api/feeds/subscriptions/:feedId` |
 
-**换源地址请重新订阅**：`url` 决定抓取目标，改了它 `feedId` 就对不上（`feedId === sha256(url)`，
-抓取侧会判成 `url-feed-id-mismatch` 直接跳过）。所以 `url` 不在可改字段里 —— 这不是限制没做，
-而是刻意不让改。
+**改地址是支持的**（`feedId` 与 url 无关，条目与已读状态原地保留）。改完会立刻触发一次抓取，
+让「换过去抓不到」马上暴露，而不是等到下一轮调度。地址合法性不在这条路径上单独预检 ——
+抓取前的 SSRF 闸门会判（它是唯一能检查「即将连接的 IP」的位置）。
 
 ### 订阅源/正文图片指向内网地址：SSRF 防护
 

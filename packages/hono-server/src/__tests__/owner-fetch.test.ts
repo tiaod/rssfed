@@ -99,10 +99,11 @@ vi.mock("../rss/entry-images", async (importOriginal) => {
 })
 
 const { fetchOwnerFeed, normalizeRetention } = await import("../services/owner-fetch")
-const { deriveFeedId } = await import("../couchdb/subscription-doc")
+const { generateFeedId } = await import("../couchdb/subscription-doc")
 
 const URL = "https://example.com/feed.xml"
-const FEED_ID = deriveFeedId(URL)
+// feedId 是随机的不透明标识：这里固定一份，方便断言 `entry:{feedId}:{hash}` 的前缀
+const FEED_ID = generateFeedId()
 
 function rss(items: Array<{ title: string, link: string, pubDate?: string }>): string {
   return `<?xml version="1.0"?><rss version="2.0"><channel><title>示例源</title>${
@@ -141,14 +142,17 @@ describe("fetchOwnerFeed：跳过路径", () => {
     expect(state.inserted).toHaveLength(0)
   })
 
-  it("feedId 与 url 不匹配：拒绝写入（否则条目会以错误的 id 前缀落库）", async () => {
+  it("另一个源 id 也能写：feedId 与 url 不再绑定（换地址不必换订阅身份）", async () => {
+    const otherId = generateFeedId()
     const result = await fetchOwnerFeed({
       owner: { kind: "user", id: "u1" },
-      feedId: deriveFeedId("https://other.test/feed"),
+      feedId: otherId,
       url: URL,
     })
-    expect(result.skipped).toBe("feed-id-mismatch")
-    expect(state.inserted).toHaveLength(0)
+    expect(result.newEntries).toBe(2)
+    // 条目前缀跟着**传进来的** feedId 走
+    const entries = state.inserted.filter((doc) => doc.type === "entry")
+    expect(entries.every((doc) => String(doc._id).startsWith(`entry:${otherId}:`))).toBe(true)
   })
 })
 

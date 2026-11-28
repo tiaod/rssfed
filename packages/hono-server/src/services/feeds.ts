@@ -3,7 +3,9 @@ import { parseFeedUrl, formatFeedError, type ParsedFeed } from "../rss/parser"
 import type { OpmlFeed } from "../rss/opml"
 import { createCouchDb, ensureTimelineDatabase } from "../couchdb/client"
 import {
-  deriveFeedId,
+  describeSubscriptionReject,
+  generateFeedId,
+  normalizeFeedUrl,
   parseSubscription,
   SUBSCRIPTION_TYPE,
   subscriptionDocId,
@@ -49,18 +51,32 @@ export interface FeedMeta {
   image?: string
 }
 
-/** 由 URL 确定性派生 feedId（实现见 couchdb/subscription-doc.ts，这里转出以保持既有导入路径） */
-export { deriveFeedId }
+/**
+ * 在新订阅创建前解析出该用哪个 feedId。
+ *
+ * 语义是「这条 url 已经订过就复用它的 id，否则生成一个新的」—— 以前那是
+ * `deriveFeedId(url)` 的副作用（同一 url 恒定同一 id，靠 `_id` 409 去重）。
+ * id 改随机之后**去重必须显式做**，否则同一个 url 订两次会得到两条互不相干的订阅：
+ * 各自抓取、各写一份条目、已读状态也不共享。
+ *
+ * @param userId 去重只看这个用户自己的订阅（每 owner 各抓各的，跨用户没有共享 id 的意义）
+ */
+export async function resolveFeedId(userId: string, url: string): Promise<string> {
+  const existing = await findFeedIdByUrl(userId, normalizeFeedUrl(url))
+  return existing || generateFeedId()
+}
 
 /**
- * 解析 feedId：URL 已出现在该用户的订阅里时复用它，否则按完整 URL 哈希派生。
+ * 在当前用户的订阅里找「已经是这个地址」的那条，返回它的 feedId。
  *
- * 与旧的 `resolveFeedId` 不同：以前查的是全局 `feeds` 注册表，现在没有注册表了 ——
- * 同一个 URL 在任何 owner 那里派生的 id 都相同（纯函数），所以这里其实是纯派生。
- * 保留这个函数名是因为 MCP / 路由层都在用，语义（可能查一下现有订阅）保持不变。
+ * 只查**本人**的订阅：跨用户的 id 没有共享意义（每 owner 各抓各的、各有各的库），
+ * 而订阅文档是唯一权威，所以去重范围就是这个用户的库。
  */
-export async function resolveFeedId(url: string): Promise<string> {
-  return deriveFeedId(url)
+async function findFeedIdByUrl(userId: string, url: string): Promise<string> {
+  const docs = await listSubscriptionDocs(userId)
+  const hit = docs.find((doc) => doc.kind !== "bot" && typeof doc.url === "string"
+    && normalizeFeedUrl(doc.url) === url)
+  return hit?.feedId ?? ""
 }
 
 /**
@@ -68,6 +84,9 @@ export async function resolveFeedId(url: string): Promise<string> {
  *
  * 对**已订阅**的源：不重复写文档、不重复入队（调度器本来就在轮询）。
  * 对**新**订阅：写订阅文档 + 入队一次首抓；标题用解析结果或 OPML 里的兜底。
+ *
+ * 去重按 **url** 而不是 id（id 现在是随机的，不再能当去重键），同一地址第二次订阅
+ * 会复用已有那条订阅的 id，行为与改造前一致。
  *
  * @param options.probe 是否内联解析一次拿标题（单条添加要即时确认；OPML 导入关掉，
  *   几十上百个源同步下载会很慢，而且 worker 马上还要再抓一遍）
@@ -78,12 +97,13 @@ export async function ensureFeedSubscribed(
   options: { probe?: boolean } = {},
 ): Promise<{ meta: FeedMeta, added: boolean }> {
   const probe = options.probe ?? true
-  const feedId = deriveFeedId(item.url)
+  const url = normalizeFeedUrl(item.url)
+  const feedId = (await findFeedIdByUrl(userId, url)) || generateFeedId()
 
   let parsed: ParsedFeed | null = null
   if (probe) {
     try {
-      parsed = await parseFeedUrl(item.url)
+      parsed = await parseFeedUrl(url)
     } catch {
       // 忽略：用标题兜底，错误状态由 worker 抓取时标记（订阅本身不因一次探测失败而失败）
     }
@@ -91,8 +111,8 @@ export async function ensureFeedSubscribed(
 
   const meta: FeedMeta = {
     feedId,
-    url: item.url,
-    title: parsed?.title ?? item.title ?? item.url,
+    url,
+    title: parsed?.title ?? item.title ?? url,
     siteUrl: parsed?.link,
     description: parsed?.description,
     image: parsed?.image?.url,
@@ -102,7 +122,7 @@ export async function ensureFeedSubscribed(
   const added = await addSubscriptionIfAbsent(userDb, item, meta)
   if (added) {
     // 首抓：新订阅立刻抓一次，用户不用等下一轮调度
-    await enqueueOwnerFetch({ owner: { kind: "user", id: userId }, feedId, url: item.url }).catch(() => {})
+    await enqueueOwnerFetch({ owner: { kind: "user", id: userId }, feedId, url }).catch(() => {})
   }
   return { meta, added }
 }
@@ -234,23 +254,39 @@ export async function setSubscriptionPaused(userId: string, feedId: string, paus
   return false
 }
 
+/** 可改的订阅字段。`url` 改的是**抓取目标** */
+export interface SubscriptionPatch {
+  title?: string
+  category?: string
+  /** 新的抓取地址 */
+  url?: string
+}
+
 /**
- * 用户对**自己这一个订阅**的个性化修改（显示名 / 分组）。
+ * 用户对**自己这一个订阅**的个性化修改（显示名 / 分组 / 抓取地址）。
  *
  * 写的是用户库里的 `subscription:{feedId}` 文档，与前端「编辑订阅」弹窗
  * （`usePouchDb.updateSubscription`）完全同源 —— 客户端从用户库读的正是这份 title/category，
  * 所以改完立刻可见。
  *
- * **`url` 不在可改字段里**：它决定抓取目标，改它等于换源；而且改了 url 会让
- * `feedId` 与 url 不再匹配（`parseSubscription` 会拒掉这条订阅）。换源请重新订阅。
+ * ## 改地址（`url`）
+ *
+ * `feedId` 是随机标识、与 url 无关，所以改地址**不动订阅身份**：条目、已读收藏、调度状态
+ * 全都原地保留（它们按 feedId 索引），只是下一轮抓取换个目标。这是 `feedId` 随机化买到的能力。
+ *
+ * 地址本身是否可访问不在这里判断：批量的地址校验留给抓取前的 SSRF 闸门
+ * （每次抓取都跑，含重定向逐跳；`rss/ssrf-guard.ts`）。这里只做「写进去」这一件事。
  *
  * @returns true=已写入；false=该 feed 不在当前用户的订阅里
  */
 export async function updateUserSubscription(
   userId: string,
   feedId: string,
-  patch: { title?: string, category?: string },
+  patch: SubscriptionPatch,
 ): Promise<boolean> {
+  const touched = patch.title !== undefined || patch.category !== undefined || patch.url !== undefined
+  if (!touched) return false
+
   const userDb = createCouchDb(await ensureTimelineDatabase(userId))
   const docId = subscriptionDocId(feedId)
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -260,15 +296,16 @@ export async function updateUserSubscription(
     } catch {
       return false
     }
-    if (patch.title === undefined && patch.category === undefined) return false
     // 只合入传入的字段：undefined 表示"不动这个字段"，与前端 updateSubscription 的语义一致
     if (patch.title !== undefined) doc.title = patch.title
     if (patch.category !== undefined) doc.category = patch.category
+    if (patch.url !== undefined) doc.url = normalizeFeedUrl(patch.url)
     try {
       await userDb.insert(doc as never)
       return true
     } catch (err) {
       if ((err as { statusCode?: number })?.statusCode !== 409) throw err
+      // 409：客户端同时改了这条文档，重读重算
     }
   }
   return false
@@ -322,9 +359,14 @@ export async function listSubscriptionsForUser(userId: string) {
   return [
     ...feedDocs.map((doc) => {
       const entry = doc.feedId ? schedule?.sources?.[doc.feedId] : undefined
+      // 脏订阅要给用户看见：它不会进抓取队列，也就永远不会有 lastErrorAt / errorStreak，
+      // 只看 schedule 的话它会一直显示"活跃"—— 正是「订阅在、时间线不动」那个现象。
+      const parsed = parseSubscription(doc)
       const status = doc.paused === true || entry?.paused === true
         ? "paused" as const
-        : entry?.lastErrorAt && (entry.errorStreak ?? 0) > 0 ? "error" as const : "active" as const
+        : !parsed.ok
+          ? "error" as const
+          : entry?.lastErrorAt && (entry.errorStreak ?? 0) > 0 ? "error" as const : "active" as const
       return {
         feedId: doc.feedId,
         kind: "feed" as const,
@@ -335,7 +377,9 @@ export async function listSubscriptionsForUser(userId: string) {
         category: doc.category,
         createdAt: doc.createdAt,
         status,
-        errorMessage: status === "error" ? lastErrorLabel(entry) : undefined,
+        errorMessage: !parsed.ok
+          ? describeSubscriptionReject(parsed.reason)
+          : status === "error" ? lastErrorLabel(entry) : undefined,
         lastFetchedAt: entry?.lastFetchedAt,
         lastNewEntryAt: entry?.lastNewEntryAt,
         // 抓取地址：编辑订阅弹窗只读展示（前端离线时回退本地 FeedDoc）
@@ -382,6 +426,7 @@ export async function addSubscriptionByUrl(
   url: string,
   category?: string,
 ): Promise<{ feedId: string, added: boolean, title: string }> {
+  // 地址是否可访问交给抓取前的 SSRF 闸门；这里只做「订上」这一件事。
   // probe 默认开：单条添加要即时给出标题；解析失败的源也照样订阅（错误由 worker 标记）
   const { meta, added } = await ensureFeedSubscribed(userId, {
     url,

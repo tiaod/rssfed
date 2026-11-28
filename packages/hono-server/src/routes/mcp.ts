@@ -11,6 +11,7 @@ import {
   refetchFeed,
   resolveFeedId,
   formatFeedError,
+  type SubscriptionPatch,
 } from "../services/feeds"
 import { parseFeedUrl } from "../rss/parser"
 import {
@@ -108,7 +109,9 @@ async function buildServer(ctx: McpRequestContext): Promise<McpServer> {
     async ({ url }) => {
       try {
         const parsed = await parseFeedUrl(url)
-        const feedId = await resolveFeedId(url)
+        // 已订阅过就是它现有的 id；没有则给一个**候选** id（真正创建时才落库，
+        // 见 add_subscription —— 这个工具只校验、不写）
+        const feedId = await resolveFeedId(userId, url)
         return textContent({
           feedId,
           title: parsed.title,
@@ -191,7 +194,7 @@ async function buildServer(ctx: McpRequestContext): Promise<McpServer> {
     "update_subscription",
     {
       title: "修改我的订阅信息",
-      description: "修改当前用户**自己这一条订阅**的显示名（title）与分组（category），只影响本人，不影响其他订阅同一个源的用户。源地址/站点地址等源级字段不可通过此工具修改。",
+      description: "修改当前用户**自己这一条订阅**的显示名（title）、分组（category）或抓取地址（url），只影响本人。站点地址/描述/图标是抓取时解析出来的，不可改。",
       inputSchema: z.object({
         feedId: z.string(),
         title: z.string().optional().describe("订阅列表里的显示名"),
@@ -203,22 +206,30 @@ async function buildServer(ctx: McpRequestContext): Promise<McpServer> {
       }),
     },
     async ({ feedId, ...patch }) => {
-      // 源级字段（url/siteUrl/description/image）一律不接受：
-      //   - `url` 决定抓取目标，改它等于换源，而且会让 feedId 与 url 不再匹配
-      //     （抓取侧会判成脏订阅直接跳过，见 couchdb/subscription-doc.ts）；
-      //   - 其余字段是抓取时从 RSS 解析出来的展示信息，由抓取路径维护，手改会被下一轮覆盖。
-      const globalFields = ["url", "description", "siteUrl", "image"].filter(
+      // 源级字段里只有 `url` 能改（那是抓取目标）；siteUrl/description/image 是抓取时
+      // 从 RSS 解析出来的展示信息，由抓取路径维护，手改会被下一轮抓取覆盖，所以一律不接受。
+      const managedFields = ["description", "siteUrl", "image"].filter(
         (k) => (patch as Record<string, unknown>)[k] !== undefined,
       )
-      if (globalFields.length) {
+      if (managedFields.length) {
         return errorContent(
-          `cannot update source-level fields via this tool: ${globalFields.join(", ")}`
-            + " (only title/category are personal; source metadata is admin-managed)",
+          `cannot update source-level fields via this tool: ${managedFields.join(", ")}`
+            + " (they come from the feed itself; only title/category/url are yours)",
         )
       }
-      const ok = await updateUserSubscription(userId, feedId, { title: patch.title, category: patch.category })
+
+      const next: SubscriptionPatch = { title: patch.title, category: patch.category }
+      let urlChanged = false
+      if (patch.url !== undefined) {
+        next.url = patch.url
+        urlChanged = true
+      }
+
+      const ok = await updateUserSubscription(userId, feedId, next)
       if (!ok) return errorContent(`cannot update: feed not subscribed or not found: ${feedId}`)
-      return textContent({ feedId, updated: true, title: patch.title, category: patch.category })
+      // 换了目标就立刻抓一次，别让「抓不到」等到下一轮调度才暴露
+      if (urlChanged) await refetchFeed(userId, feedId).catch(() => false)
+      return textContent({ feedId, updated: true, title: patch.title, category: patch.category, url: next.url })
     },
   )
 

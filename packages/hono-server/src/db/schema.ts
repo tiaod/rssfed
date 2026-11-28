@@ -214,8 +214,9 @@ export const bots = pgTable("bots", {
  * 直接写进各自的 CouchDB 库。Bot 要被调度抓取，就必须自己带一份「抓什么地址」——
  * 这张表就是 Bot 那侧的订阅来源，`url` 是它的抓取目标。
  *
- * `feedId` 仍保留并与 `deriveFeedId(url)` 一致：条目的 doc id 形如 `entry:{feedId}:{hash}`，
- * 换成 URL 就无法与用户库里的同名条目对齐（同一篇内容在 Bot 库里也叫这个名字）。
+ * `feedId` 是不透明的源标识（随机生成，与 url 无关）：条目的 doc id 形如
+ * `entry:{feedId}:{hash}`，所以它必须与用户订阅里那条**同一个值**，同一篇内容在
+ * Bot 库与用户库里才叫同一个名字。
  *
  * 与用户订阅的区别：用户的订阅在用户库里（`subscription:` 文档，离线可改），
  * Bot 没有客户端可写形态，所以放在 PG 是合理的 —— 它不会被离线合并，也不存在投影漂移。
@@ -223,7 +224,7 @@ export const bots = pgTable("bots", {
 export const botFeeds = pgTable("bot_feeds", {
   id: text("id").primaryKey(),
   botId: text("bot_id").notNull().references(() => bots.id, { onDelete: "cascade" }),
-  /** 条目前缀用的源 id：`deriveFeedId(url)` */
+  /** 条目前缀用的源 id（取自用户那条订阅文档，不在这里生成） */
   feedId: text("feed_id").notNull(),
   /** 抓取地址（Bot 自力抓取的唯一依据） */
   url: text("url").notNull(),

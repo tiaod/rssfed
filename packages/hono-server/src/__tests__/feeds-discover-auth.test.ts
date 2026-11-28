@@ -44,7 +44,12 @@ vi.mock("../workers", () => ({ enqueueOwnerFetch: async () => {} }))
 
 vi.mock("../couchdb/client", () => ({
   // get 抛错 = FeedDoc 还不存在，于是 seedFeedDoc 走首次插入路径（生产里就是这个行为）
-  createCouchDb: () => ({ get: async () => { throw new Error("not found") }, insert: async () => ({}) }),
+  // list 返回空 = 还没有任何订阅，所以 discover 会给一个**新**的随机 feedId
+  createCouchDb: () => ({
+    get: async () => { throw new Error("not found") },
+    insert: async () => ({}),
+    list: async () => ({ rows: [] }),
+  }),
   ensureTimelineDatabase: async () => "db_user",
 }))
 

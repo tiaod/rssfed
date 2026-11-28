@@ -27,7 +27,8 @@ import { dropSourceSchedule } from "./owner-schedule"
  *
  * 用户库里的 `entry:{feedId}:{hash}` 的 `feedId` 前缀是**退订清理的唯一依据**：
  * 按前缀范围 `_purge` 就能精确删掉某个源的全部条目，不必扫描全库。
- * 这个前缀由 `deriveFeedId(url)` 决定，与 owner 无关，所以跨用户一致。
+ * 前缀就是那条订阅文档上的 `feedId`（随机、不透明），这条性质与「id 怎么来的」无关 ——
+ * 它只要求同一个源的条目共用一个稳定的前缀。
  */
 
 // ── 每用户设置 ──

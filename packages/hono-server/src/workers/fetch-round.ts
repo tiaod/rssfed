@@ -38,6 +38,13 @@ interface PendingFetchRound {
   sources: number
   /** 本轮判出来到期的源数 */
   due: number
+  /**
+   * 本轮被判脏、因此没抓的订阅数。
+   *
+   * 必须在调度时当场定下来：脏订阅**不会**产生 job，job 侧回填不了这个数字。
+   * 它是「订阅在、时间线不动」唯一的解释来源，不记就等于故障不可见。
+   */
+  dirty: number
   /** 本轮开始的时刻（结算时算耗时） */
   startedAt: number
   /**
@@ -81,13 +88,14 @@ export function createFetchRoundBook() {
    * 同一 owner 已有未结算的一轮时直接覆盖：说明上一轮还有 job 没回来，
    * 而调度不能为了一条调试记录停下来等它。被覆盖那一轮的 job 之后会因令牌不符被丢弃。
    */
-  function begin(key: string, input: { sources: number, due: number, now?: number }): string {
+  function begin(key: string, input: { sources: number, due: number, dirty?: number, now?: number }): string {
     const token = `${input.now ?? Date.now()}#${++sequence}`
     const startedAt = input.now ?? Date.now()
     pending.set(key, {
       token,
       sources: input.sources,
       due: input.due,
+      dirty: Math.max(0, input.dirty ?? 0),
       startedAt,
       lastActivityAt: startedAt,
       newEntries: 0,
@@ -117,6 +125,7 @@ export function createFetchRoundBook() {
       round: {
         sources: current.sources,
         due: current.due,
+        dirty: current.dirty,
         newEntries: current.newEntries,
         trimmedEntries: current.trimmedEntries,
         failures: current.failures,

@@ -7,7 +7,7 @@ import { envInt } from "../env"
 import { fetchOwnerFeed, normalizeRetention } from "../services/owner-fetch"
 import { mergeSourceSchedule, readSchedule } from "../services/owner-schedule"
 import { isFeedDue, feedJitterMs, type FetchScheduleOptions } from "./fetch-schedule"
-import { parseSubscription, deriveFeedId } from "../couchdb/subscription-doc"
+import { parseSubscription, normalizeFeedUrl, type ParsedSubscription } from "../couchdb/subscription-doc"
 import { collectScheduleTargets } from "../services/owner-platform"
 import { listBotSubscribers, syncBotEntriesToUser } from "../services/bot-subscription-sync"
 import { recordFetchRound } from "../services/timeline-events"
@@ -250,7 +250,10 @@ export async function enqueueOwnerFetch(data: FetchJobData): Promise<void> {
  * 从库里读订阅文档而不是接收参数：调用方（路由）不该重复实现"哪些订阅要抓"。
  */
 export async function enqueueOwnerSubscriptions(owner: FetchOwnerJob, options: { bypassCache?: boolean } = {}): Promise<number> {
-  const jobs = await collectOwnerSources(owner)
+  const { sources: jobs, dirty } = await collectOwnerSources(owner)
+  if (dirty.length > 0) {
+    console.warn(`[Fetch] ${owner.kind}=${owner.id} 有 ${dirty.length} 条订阅被判脏、不会抓取：${dirty.map((d) => d.docId).join(", ")}`)
+  }
   let queued = 0
   for (const source of jobs) {
     if (source.paused) continue
@@ -284,23 +287,44 @@ export interface OwnerSource {
   paused: boolean
 }
 
+/** 一条被判脏、因此不会被抓取的订阅（要让它出现在同步日志里，不能静默少抓） */
+export interface DirtySubscription {
+  /** 订阅文档 id（`subscription:{feedId}`） */
+  docId: string
+  /** 展示名：文档标题，取不到时用文档 id */
+  title: string
+  /** 拒绝原因（枚举，见 subscription-doc.ts） */
+  reason: Exclude<ParsedSubscription, { ok: true }>["reason"]
+}
+
+/** collectOwnerSources 的结果：可抓的源 + 被判脏的订阅 */
+export interface CollectedOwnerSources {
+  sources: OwnerSource[]
+  dirty: DirtySubscription[]
+}
+
 /**
  * 收集某 owner 当前要抓的源（用户：库里的订阅文档；Bot：`bot_feeds` 表）。
  *
- * 脏文档（缺 url / feedId 与 url 不匹配 / `kind: 'bot'` 的 Bot 订阅）在这里就被过滤掉并计数，
- * 让调度日志能看见"有多少条订阅是坏的"，而不是静默少抓。
+ * 脏文档（缺 url / feedId 与 url 不匹配 / `kind: 'bot'` 的 Bot 订阅）在这里被过滤掉，
+ * **并在返回值里带出来**（`dirty`）—— 只写一行 console.warn 是不够的：
+ * 用户看到的是「订阅在、时间线不动」，而服务端日志他看不到。
  */
-export async function collectOwnerSources(owner: FetchOwnerJob): Promise<OwnerSource[]> {
+export async function collectOwnerSources(owner: FetchOwnerJob): Promise<CollectedOwnerSources> {
   if (owner.kind === "bot") {
     const rows = await db.select().from(botFeeds).where(eq(botFeeds.botId, owner.id))
     // Bot 关联没有"暂停"这个概念，也没有对应端点（`bot_feeds` 那一列已随旧模型删掉），
     // 所以恒为 false：调度照常按自适应间隔抓它关联的源。
-    return rows.map((row) => ({
-      feedId: row.feedId,
-      url: row.url,
-      title: row.title,
-      paused: false,
-    }))
+    return {
+      sources: rows.map((row) => ({
+        feedId: row.feedId,
+        // 存量行可能带着写入时的首尾空白：抓取与派生 id 都用同一个规范化串
+        url: normalizeFeedUrl(row.url),
+        title: row.title,
+        paused: false,
+      })),
+      dirty: [],
+    }
   }
 
   const dbName = await ensureTimelineDatabase(owner.id)
@@ -310,20 +334,28 @@ export async function collectOwnerSources(owner: FetchOwnerJob): Promise<OwnerSo
     endkey: "subscription:\uffff",
     include_docs: true,
   })
-  const out: OwnerSource[] = []
+  const sources: OwnerSource[] = []
+  const dirty: DirtySubscription[] = []
   for (const row of rows) {
+    // 客户端可写这份文档，所以地址不可信 —— 但这里**不**判它能不能访问：
+    // 真正的 SSRF 闸门在每次抓取前跑（fetchOwnerFeed → assertFetchableUrl），
+    // 那才检查「即将连接的 IP」，也是唯一能防 DNS rebinding 的位置。
     const parsed = parseSubscription(row.doc as never)
     if (!parsed.ok) {
-      // 老数据（重构前写的订阅没有 url）会落到 missing-url；它们没法自动修，
-      // 只能由用户重新订阅一次 —— 测试期直接清库重来，不做兼容。
-      if (parsed.reason !== "bot-subscription") {
-        console.warn(`[Fetch] 跳过脏订阅 ${row.id}：${parsed.reason}`)
-      }
+      // Bot 订阅不是脏数据，它本来就不该抓
+      if (parsed.reason === "bot-subscription") continue
+      const doc = row.doc as { title?: unknown } | undefined
+      dirty.push({
+        docId: row.id,
+        title: typeof doc?.title === "string" && doc.title.trim() ? doc.title.trim() : row.id,
+        reason: parsed.reason,
+      })
+      console.warn(`[Fetch] 跳过脏订阅 ${row.id}：${parsed.reason}`)
       continue
     }
-    out.push({ feedId: parsed.feedId, url: parsed.url, title: parsed.title, paused: parsed.paused })
+    sources.push({ feedId: parsed.feedId, url: parsed.url, title: parsed.title, paused: parsed.paused })
   }
-  return out
+  return { sources, dirty }
 }
 
 const FETCH_INTERVAL = envInt("FETCH_INTERVAL", 900_000)
@@ -375,12 +407,14 @@ export async function scheduleOwnerFetches(): Promise<void> {
 
     if (target.paused) continue
 
-    const sources = await collectOwnerSources(target.owner).catch((err) => {
+    const collected = await collectOwnerSources(target.owner).catch((err) => {
       console.warn(`[Fetch] 读取 ${target.owner.kind}=${target.owner.id} 的订阅失败：${(err as Error)?.message ?? err}`)
-      return [] as OwnerSource[]
+      return { sources: [] as OwnerSource[], dirty: [] as DirtySubscription[] }
     })
+    const { sources, dirty } = collected
     sourceTotal += sources.length
-    if (sources.length === 0) continue
+    // 全是脏订阅时也要开一轮：否则「订阅在、时间线不动」永远不会出现在同步日志里
+    if (sources.length === 0 && dirty.length === 0) continue
 
     const schedule = await readSchedule(target.dbName).catch(() => null)
     const due = sources.filter((source) => {
@@ -399,7 +433,7 @@ export async function scheduleOwnerFetches(): Promise<void> {
     // 到期为 0 也要开一轮：空转本身是答案（「跑过但没有要抓的」≠「没跑」）。
     // 少记一条由 recordFetchRound 的合并窗口负责，调度这边不省。
     const roundToken = bookKey
-      ? fetchRounds.begin(bookKey, { sources: sources.length, due: due.length, now })
+      ? fetchRounds.begin(bookKey, { sources: sources.length, due: due.length, dirty: dirty.length, now })
       : undefined
     if (due.length === 0) continue
     dueTotal += due.length
@@ -457,4 +491,4 @@ async function syncBotEntryToSubscribers(botId: string): Promise<void> {
 }
 
 /** 解析并规范化一条订阅文档（导出给路由/工具复用） */
-export { parseSubscription, deriveFeedId }
+export { parseSubscription }

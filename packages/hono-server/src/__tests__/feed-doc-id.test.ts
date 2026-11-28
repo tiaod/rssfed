@@ -1,26 +1,20 @@
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it } from "vitest"
+import { feedDocId } from "../couchdb/doc-ids"
+import { generateFeedId, isValidFeedId } from "../couchdb/subscription-doc"
 
 /**
  * FeedDoc 的 CouchDB 文档 id 规则。
  *
- * feedId 是 base64url 派生的，会以 `_` 开头（现网 707 个源里 9 个），而 CouchDB 保留
- * `_` 开头的文档 id：直接用 feedId 当 `_id` 的源，每次抓取都在写 FeedDoc 时失败，
+ * 存量 feedId 来自 `sha256(url).base64url`，会以 `_` 开头（现网 707 个源里 9 个），而
+ * CouchDB 保留 `_` 开头的文档 id：直接用它们当 `_id` 的源，每次抓取都在写 FeedDoc 时失败，
  * 库里只剩 `_design/main`，表现为「订阅在、永远没数据」。
+ *
+ * 现在 feedId 改为随机生成（不含 `_`），这个坑对新数据不再出现；但**存量订阅还在用旧 id**，
+ * 所以 `feedDocId` 的前缀逻辑不能删 —— 删了那 9 个源会立刻复发。
  */
 
-// services/feeds 会拉进 Redis/PG 客户端，这里只关心 deriveFeedId，mock 掉即可
-vi.mock("../workers", () => ({ enqueueOwnerFetch: async () => {} }))
-vi.mock("../db", () => ({ db: {}, bots: {} }))
-vi.mock("../couchdb/client", () => ({
-  createCouchDb: () => ({}),
-  ensureTimelineDatabase: async () => "db_user",
-}))
-
-const { feedDocId } = await import("../couchdb/doc-ids")
-const { deriveFeedId } = await import("../services/feeds")
-
 describe("feedDocId", () => {
-  it("下划线开头的 feedId 加前缀，CouchDB 才肯收", () => {
+  it("下划线开头的 feedId 加前缀，CouchDB 才肯收（存量数据）", () => {
     expect(feedDocId("_2lv5T_YCYekFKFn")).toBe("feed_2lv5T_YCYekFKFn")
     expect(feedDocId("_2lv5T_YCYekFKFn").startsWith("_")).toBe(false)
   })
@@ -43,9 +37,15 @@ describe("feedDocId", () => {
     for (const id of ids) expect(feedDocId(id).startsWith("_")).toBe(false)
   })
 
-  it("真实案例：smashingsecurity 的 feedId 以 _ 开头（就是报 reserved 错的那批）", () => {
-    const feedId = deriveFeedId("https://www.smashingsecurity.com/rss")
-    expect(feedId.startsWith("_")).toBe(true)
-    expect(feedDocId(feedId)).toBe(`feed${feedId}`)
+  it("新生成的 feedId 不会被前缀函数改写（它本来就不含 `_`）", () => {
+    for (let i = 0; i < 200; i++) {
+      const id = generateFeedId()
+      expect(feedDocId(id)).toBe(id)
+    }
+  })
+
+  it("随机 id 与存量 base64url id 都通过形状校验（升级后老订阅不能一起变脏）", () => {
+    expect(isValidFeedId("_2lv5T_YCYekFKFn")).toBe(true)
+    expect(isValidFeedId(generateFeedId())).toBe(true)
   })
 })

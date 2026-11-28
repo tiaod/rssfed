@@ -15,6 +15,8 @@ const state = vi.hoisted(() => ({
   behavior: new Map<string, "ok" | "duplicate" | "fail">(),
   /** 已处理过的 url，用于确认去重后每个源只处理一次 */
   calls: [] as string[],
+  /** 导入前用户库里已有的订阅文档（按 url 去重的依据） */
+  existingDocs: [] as Array<{ feedId: string, url: string }>,
 }))
 
 vi.mock("../auth", () => ({
@@ -32,9 +34,12 @@ vi.mock("../couchdb/client", () => ({
   ensureTimelineDatabase: async () => "db_user",
 }))
 
-// feedId 现在是 url 的纯函数派生（没有注册表可查），所以直接按 url 造假 id
+// feedId 现在是随机的不透明 id，所以这里给一个确定性的假实现，方便断言。
+// normalizeFeedUrl 必须一起给出：路由会用它做「已订阅地址 → 现有 id」的去重键。
+let feedIdSeq = 0
 vi.mock("../couchdb/subscription-doc", () => ({
-  deriveFeedId: (url: string) => `id_${url}`,
+  generateFeedId: () => `id_${++feedIdSeq}`,
+  normalizeFeedUrl: (url: string) => url.trim(),
   subscriptionDocId: (feedId: string) => `subscription:${feedId}`,
   SUBSCRIPTION_TYPE: "subscription",
   parseSubscription: () => ({ ok: false, reason: "missing-url" }),
@@ -47,6 +52,8 @@ vi.mock("../services/feeds", () => ({
     return state.behavior.get(item.url) !== "duplicate"
   },
   listSubscriptionsForUser: async () => [],
+  // 导入前读一次已有订阅，按 url 去重（id 随机之后不能再靠 _id 冲突去重）
+  listSubscriptionDocs: async () => state.existingDocs,
 }))
 
 const { feedsRouter } = await import("../routes/feeds")
@@ -86,6 +93,8 @@ beforeEach(() => {
   state.session = { user: { id: "u1" } }
   state.behavior = new Map()
   state.calls = []
+  state.existingDocs = []
+  feedIdSeq = 0
 })
 
 describe("POST /api/feeds/import-opml（流式）", () => {
@@ -137,6 +146,18 @@ describe("POST /api/feeds/import-opml（流式）", () => {
 
     expect(readEvents(await res.text())[0]).toEqual({ type: "start", total: 1 })
     expect(state.calls).toEqual(["https://same.test/rss"])
+  })
+
+  it("文件里的源早已订阅过：复用现有 feedId，不造第二条订阅", async () => {
+    state.behavior.set("https://old.test/rss", "duplicate")
+    state.existingDocs = [{ feedId: "existing00000001", url: "https://old.test/rss" }]
+
+    const res = await postImport(opmlOf(["https://old.test/rss"]))
+
+    const events = readEvents(await res.text())
+    // 用的是已有的 id（不是新生成的 id_1），所以 insert 命中 409 → skipped
+    expect(state.calls).toEqual(["https://old.test/rss"])
+    expect(events.at(-1)).toMatchObject({ type: "done", imported: 0, skipped: 1 })
   })
 
   it("未登录返回 401（不开流）", async () => {

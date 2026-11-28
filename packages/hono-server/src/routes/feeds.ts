@@ -2,17 +2,20 @@ import { Hono, type Context, type Next } from "hono"
 import { parseFeedUrl, formatFeedError } from "../rss/parser"
 import { parseOpml, type OpmlFeed } from "../rss/opml"
 import { createCouchDb, ensureTimelineDatabase } from "../couchdb/client"
-import { deriveFeedId } from "../couchdb/subscription-doc"
+import { generateFeedId, normalizeFeedUrl } from "../couchdb/subscription-doc"
 import { feedDocId } from "../couchdb/doc-ids"
 import {
   addSubscriptionIfAbsent,
   ensureFeedSubscribed,
+  listSubscriptionDocs,
   listSubscriptionsForUser,
   refetchFeed,
   removeSubscription,
+  resolveFeedId,
   setSubscriptionPaused,
   updateUserSubscription,
   type FeedMeta,
+  type SubscriptionPatch,
 } from "../services/feeds"
 import { purgeSubscriptionContent } from "../services/timeline"
 import { purgeBotFromUser, syncBotEntriesToUser } from "../services/bot-subscription-sync"
@@ -41,30 +44,29 @@ export const feedsRouter = new Hono<{ Variables: FeedsVariables }>()
  */
 
 /**
- * 发现并订阅一个新 RSS 订阅源。
+ * 发现并校验一个 RSS 订阅源（**不写订阅**，但会告诉你该用哪个 feedId）。
  *
  * **必须登录**：这个端点会让服务端按请求里的 URL 真实发一次 HTTP 请求，等于「替调用方
  * 访问任意地址」。没有会话时它就是一个免鉴权的 SSRF 入口（实测未登录 POST
  * `{"url":"http://127.0.0.1:5984/"}` 能拿到内网 CouchDB 的响应体，只是被当成"不是 feed"
- * 报格式错误）。
- *
- * 注意这只是**第一道**闸门：地址本身的合法性（拒绝私网/环回/链路本地）在 rss/ssrf-guard.ts，
+ * 报格式错误）。地址合法性由解析链路里的 SSRF 闸门负责（`rss/ssrf-guard.ts`），
  * 两道都要有 —— 光有鉴权，任何注册用户仍可拿它探内网。
- *
- * 返回的 `url` 会被客户端写进订阅文档，而抓取侧**每次都重新过一遍 SSRF 闸门**
- * （订阅文档是客户端可写的，不能信任里面的地址）。
  */
 feedsRouter.post("/discover", requireAuth, async (c) => {
-  const { url } = await c.req.json()
-  if (!url || typeof url !== "string") return c.json({ error: "url required" }, 400)
+  const userId = c.get("userId")
+  const body = await c.req.json().catch(() => null) as { url?: unknown } | null
+  const url = typeof body?.url === "string" ? normalizeFeedUrl(body.url) : ""
+  if (!url) return c.json({ error: "url required" }, 400)
 
   try {
     // 先解析一次：既校验地址是否真是 feed，也拿到标题给订阅文档用
     const parsed = await parseFeedUrl(url)
-    const feedId = deriveFeedId(url)
+    // 已订过就回它现有的 id（客户端据此写本地订阅文档，重复添加才不会变成两个源）
+    const feedId = await resolveFeedId(userId, url)
 
     return c.json({
       feedId,
+      // 返回规范化后的地址：客户端会把它原样写进订阅文档，抓取用的也是这个串
       url,
       title: parsed.title,
       siteUrl: parsed.link,
@@ -121,6 +123,13 @@ feedsRouter.post("/import-opml", requireAuth, async (c) => {
 
   // 用户库在开流前准备好：这里失败仍是可读的 JSON 错误，而不是流里的半截进度
   const userDb = createCouchDb(await ensureTimelineDatabase(userId))
+  // 已订阅的地址 → 现有 feedId。id 随机之后，去重只能按 url 显式做：
+  // 既拦「同一个文件里重复出现」，也拦「文件里的源早就订阅过」（否则导入会造出重复订阅）。
+  const existingByUrl = new Map(
+    (await listSubscriptionDocs(userId))
+      .filter((doc) => doc.kind !== "bot" && typeof doc.url === "string")
+      .map((doc) => [normalizeFeedUrl(doc.url as string), doc.feedId]),
+  )
   const failed: { url: string, error: string }[] = []
   let imported = 0
   let skipped = 0
@@ -154,13 +163,17 @@ feedsRouter.post("/import-opml", requireAuth, async (c) => {
         // 3. 有限并发处理：写订阅文档，单个失败不影响其余
         await mapWithConcurrency(unique, 5, async (item) => {
           if (clientGone) return
+          const url = normalizeFeedUrl(item.url)
           try {
+            // 已订阅过（本次导入先前处理到，或本来就有）→ 复用原 id，让 insert 命中 409 变 skipped
+            const feedId = existingByUrl.get(url) ?? generateFeedId()
+            existingByUrl.set(url, feedId)
             // 导入不做内联探测：标题用 OPML 的，内容交给抓取（几十上百个源同步下载会很慢，
             // 而且 worker 马上还要再抓一遍）
             const meta: FeedMeta = {
-              feedId: deriveFeedId(item.url),
-              url: item.url,
-              title: item.title || item.url,
+              feedId,
+              url,
+              title: item.title || url,
             }
             const subscribed = await addSubscriptionIfAbsent(userDb, item, meta)
             if (subscribed) imported++
@@ -214,7 +227,7 @@ feedsRouter.get("/subscriptions", requireAuth, async (c) => {
 feedsRouter.post("/subscriptions", requireAuth, async (c) => {
   const userId = c.get("userId")
   const body = await c.req.json().catch(() => null) as { url?: unknown, category?: unknown } | null
-  const url = typeof body?.url === "string" ? body.url.trim() : ""
+  const url = typeof body?.url === "string" ? normalizeFeedUrl(body.url) : ""
   if (!url) return c.json({ error: "url required" }, 400)
   const category = typeof body?.category === "string" ? body.category : undefined
 
@@ -271,18 +284,41 @@ feedsRouter.post("/bot-subscriptions/:botId/sync", requireAuth, async (c) => {
   return c.json({ ok: true, ...result })
 })
 
-/** 修改一条订阅（仅显示名与分组；换源请重新订阅） */
+/**
+ * 修改一条订阅：显示名 / 分组 / **抓取地址**。
+ *
+ * 改完地址立刻触发一次抓取 —— 用户要能马上看到「是不是抓得到」，
+ * 否则要等下一轮调度（最长 6 小时）才失败，等于把错误藏起来。
+ *
+ * 地址能不能访问交给抓取前的 SSRF 闸门判断（`rss/ssrf-guard.ts`），这里不重复判：
+ * 那套检查必须在「即将连接」那一刻做才有意义（DNS rebinding），提前判一次并不更安全。
+ */
 feedsRouter.patch("/subscriptions/:feedId", requireAuth, async (c) => {
   const userId = c.get("userId")
   const feedId = c.req.param("feedId")!
   const body = await c.req.json().catch(() => ({})) as Record<string, unknown>
-  const patch: { title?: string, category?: string } = {}
+  const patch: SubscriptionPatch = {}
   if (typeof body.title === "string") patch.title = body.title
   if (typeof body.category === "string") patch.category = body.category
+
+  let urlChanged = false
+  if (body.url !== undefined) {
+    const next = typeof body.url === "string" ? normalizeFeedUrl(body.url) : ""
+    if (!next) return c.json({ error: "url required" }, 400)
+    patch.url = next
+    urlChanged = true
+  }
+
   if (Object.keys(patch).length === 0) return c.json({ error: "no fields to update" }, 400)
 
   const ok = await updateUserSubscription(userId, feedId, patch)
-  return ok ? c.json({ ok: true }) : c.json({ error: "not subscribed" }, 404)
+  if (!ok) return c.json({ error: "not subscribed" }, 404)
+
+  // 改了目标就立刻抓一次：让「抓不到」在用户还在这个弹窗里的时候就暴露出来。
+  // 失败不影响 PATCH 本身的成功 —— 地址已经合法地写进去了，抓取结果由订阅状态体现。
+  if (urlChanged) await refetchFeed(userId, feedId).catch(() => false)
+
+  return c.json({ ok: true, url: patch.url })
 })
 
 /**

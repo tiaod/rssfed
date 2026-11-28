@@ -2,6 +2,7 @@ import crypto from "node:crypto"
 import { eq, and } from "drizzle-orm"
 import { db, bots, attachments, botFeeds } from "../db"
 import { nanoServer } from "../couchdb/client"
+import { normalizeFeedUrl } from "../couchdb/subscription-doc"
 import { getSubscribedFeedIds, listSubscriptionsForUser, listSubscriptionDocs } from "./feeds"
 
 /**
@@ -92,12 +93,16 @@ export async function addBotFeed(userId: string, botId: string, feedId: string):
   const doc = docs.find((item) => item.feedId === feedId && item.kind !== "bot")
   if (!doc || typeof doc.url !== "string" || !doc.url) return "feed-not-subscribed"
 
+  // 规范化地址：bot_feeds.url 是独立抓取时的目标，带首尾空白会让抓取缓存 key 与
+  // 用户那条订阅不一致（同一个源抓两次、两份缓存）
+  const url = normalizeFeedUrl(doc.url)
+
   await db.insert(botFeeds).values({
     id: `${botId}:${feedId}`,
     botId,
     feedId,
-    url: doc.url,
-    title: doc.title ?? doc.url,
+    url,
+    title: doc.title ?? url,
   }).onConflictDoNothing()
   return "ok"
 }

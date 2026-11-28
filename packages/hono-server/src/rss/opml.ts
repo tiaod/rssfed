@@ -29,7 +29,9 @@ export function parseOpml(xml: string): OpmlFeed[] {
 
 /** 递归遍历 outline 树，收集订阅源 */
 function walkOutline(node: any, parentCategory: string | undefined, feeds: OpmlFeed[]) {
-  const url = node.xmlUrl
+  // trim：OPML 是别的阅读器导出的，有的会在属性里留首尾空白。这里就地规范化，
+  // 导入时按 url 去重才不会把同一个源算成两个（见 routes/feeds.ts 的 import-opml）。
+  const url = typeof node.xmlUrl === "string" ? node.xmlUrl.trim() : ""
   if (url) {
     // 带 xmlUrl 的节点即订阅源
     feeds.push({

@@ -66,10 +66,17 @@ rssfed/                          # pnpm workspace
   条件请求验证器（ETag/Last-Modified），默认 TTL 10 分钟（小于 15 分钟的基础抓取间隔，保证
   一个 tick 内同源只出一次网），另有**进程内单飞**把同一 URL 的并发抓取合并成一次。
   缓存是可丢弃的中间产物（删掉最多下次重下），不承担任何一致性
-- **订阅文档必须带 `url`** — `feedId` 是 `sha256(url)` 的截断，不可逆，而调度读到订阅文档后
-  必须能直接拿到抓取地址。`url` 因此属于**客户端可写输入**（PouchDB 双向同步），
-  所以**每次抓取前都重新过 SSRF 闸门**（`rss/parser.ts` 的 `assertFetchableUrl`，含重定向逐跳
-  校验），不能因为"写入时校验过"就跳过。`feedId` 与 `url` 不匹配的订阅文档判脏并跳过
+- **订阅文档必须带 `url`；`feedId` 是不透明的随机标识** — 调度读到订阅文档后必须能直接拿到
+  抓取地址，所以 `url` 落在文档里。
+  `feedId` 与 url **没有关系**（随机 16 位、创建时定下、之后不变），因此「换地址」不再是
+  「换一个源」：条目、已读收藏、调度状态按 feedId 索引，换 url 时原地保留。
+  代价是去重必须显式按 url 做（`services/feeds.ts` 的 `resolveFeedId` 与客户端
+  `addSubscription` 各查一次），因为 `_id` 冲突不再是天然的去重闸门
+- **抓哪个地址由抓取时的 SSRF 闸门兜底** — `url` 属于**客户端可写输入**（PouchDB 双向同步），
+  但它是「写什么」的问题，不是「安不安全」的问题：每次抓取前都会完整跑
+  `assertFetchableUrl` + `lookup` 逐跳校验（`rss/ssrf-guard.ts`），检查的是**即将连接的那个 IP**，
+  DNS rebinding 也绕不过。所以没有任何「写入时批准/签名」的旁路标记 —— 多一层时间点证明
+  反而会诱导人在抓取前跳过真正的检查
 - **调度状态与每源保留条数在用户库的 `_local/schedule`** — `_local` 文档不参与复制，浏览器看不到
   「服务端啥时候抓过这个源」这种纯内部状态，也随库一起删除。里面只有两样东西：每个源的
   `lastFetchedAt` / `errorStreak` / `hasValidators`，以及自适应算出的 `retentionEntries`。
@@ -236,8 +243,10 @@ outbox 路由从该库的 `entries-by-date` 视图读取（见 `routes/bots.ts`�
 
 ## 数据流
 
-1. **订阅**：`POST /api/feeds/discover` 解析校验 → 客户端把 `{ feedId, url, title }` 写进本地 PouchDB →
-   同步到用户库的 `subscription:{feedId}`。**订阅关系的权威就在这份文档里**（含抓取地址）
+1. **订阅**：`POST /api/feeds/discover` 解析校验并给出 `feedId`（已订过就复用现有的，
+   否则新生成一个随机 id）→ 客户端把 `{ feedId, url, title }` 写进本地 PouchDB →
+   同步到用户库的 `subscription:{feedId}`。**订阅关系的权威就在这份文档里**（含抓取地址）；
+   按 url 的去重在客户端与服务端各做一次（离线新加的订阅服务端看不到）
 2. **调度**：定时器枚举所有用户库与 Bot 库 → 每个 owner 读一次 `subscription:` 区间 + 一次
    `_local/schedule` → 按自适应间隔（15m→30m→1h→3h→6h，失败指数退避）判断哪些源到期 →
    入队 `(owner, feedId)` 的抓取 job（同一个 (owner, 源) 同时只有一个 job）

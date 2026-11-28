@@ -91,6 +91,7 @@ type FetchRoundSummary = import("../services/timeline-events").FetchRoundSummary
 const round = (over: Partial<FetchRoundSummary> = {}): FetchRoundSummary => ({
   sources: 129,
   due: 0,
+  dirty: 0,
   newEntries: 0,
   trimmedEntries: 0,
   failures: 0,
@@ -116,6 +117,10 @@ describe("isRoundMeaningful", () => {
     expect(isRoundMeaningful(round({ trimmedEntries: 3 }))).toBe(true)
     expect(isRoundMeaningful(round({ failures: 1 }))).toBe(true)
   })
+
+  it("脏订阅不算干了活：它是持续状态，算进来会让 quietRounds 永远回到 0", () => {
+    expect(isRoundMeaningful(round({ dirty: 3 }))).toBe(false)
+  })
 })
 
 describe("describeRound", () => {
@@ -125,6 +130,10 @@ describe("describeRound", () => {
       .toBe("抓取：订阅 129 个源，1 个源到期；新增 40 条；裁剪 5 条（31ms）")
     expect(describeRound(round({ newEntries: 2, failures: 1 }), 9))
       .toBe("抓取：订阅 129 个源，新增 2 条；1 个源失败（9ms）")
+  })
+
+  it("有脏订阅时说出来（否则「订阅在、时间线不动」无从解释）", () => {
+    expect(describeRound(round({ dirty: 2 }), 12)).toBe("抓取：订阅 129 个源，2 条订阅需重新订阅（12ms）")
   })
 
   it("空转也有描述（首次记录用），但措辞里没有动作", () => {
@@ -182,6 +191,20 @@ describe("recordFetchRound", () => {
     expect(mocks.updates[0]).toMatchObject({
       message: "抓取：订阅 129 个源，连续 5 轮无需抓取",
       data: { rounds: 5, due: 0 },
+    })
+  })
+
+  it("脏订阅取最新一轮的存量而不是累加（同一批坏文档每轮都会重复计数）", async () => {
+    mocks.previousReconcile = {
+      id: 11,
+      at: new Date(Date.now() - 30_000),
+      // 上一条已经记过 2 条脏订阅
+      data: { sources: 129, due: 0, dirty: 2, rounds: 3, newEntries: 0, trimmedEntries: 0, failures: 0 },
+    }
+    await recordFetchRound({ userId: "u1", round: round({ dirty: 2 }), ms: 20 })
+    expect(mocks.updates[0]).toMatchObject({
+      message: "抓取：订阅 129 个源，连续 4 轮无需抓取；2 条订阅需重新订阅",
+      data: { rounds: 4, dirty: 2 },
     })
   })
 
