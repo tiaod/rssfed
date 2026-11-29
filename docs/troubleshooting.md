@@ -275,6 +275,25 @@
 - **开关**：`SSRF_GUARD_ALLOW_PRIVATE=1` 放行全部内网地址，**仅供测试**（单测大量依赖
   `127.0.0.1` 的临时 HTTP 服务，见 `vitest.config.ts`）。生产开启等于这层防护不存在。
 
+### 中文源抓进来全是乱码（`body.toString("utf-8")`）
+
+- **现象**：GBK/GB2312 编码的中文 RSS，标题和正文入库后是一串 `���ı���`。
+  **入库后不可逆** —— 重抓也不会修（条目已存在，抓取路径对已有条目直接跳过）。
+- **原因**：`fetchFeedWithRedirects` 拿到解压后的 `Buffer` 后直接
+  `body.toString("utf-8")`，无视 `Content-Type: charset=` 与 XML 声明的 `encoding=`。
+  实测一个 `<?xml ... encoding="gb2312"?>` 的源，正确解码应为 `中文标题`，
+  硬解 UTF-8 得到 `���ı���`。
+- **feedsmith 为什么不处理**：它底层是 `fast-xml-parser`，`parse` 的入参就是
+  **JS 字符串**（`parserConfig` 里只有 `trimValues` / `processEntities` 之类的解析选项，
+  没有任何编码/字节相关的项）。字节 → 字符串这一步在它之前、由调用方负责。
+  对照 Miniflux：它有独立的 `internal/reader/encoding` 包（`NewCharsetReader`），
+  在交给 XML 解码器之前就把 `io.Reader` 包成了正确的字符集。
+- **解法**：`decodeFeedBody(body, contentType)`，顺序是
+  `Content-Type` 的 charset（HTTP 头优先，RFC 7231）→ XML 声明 → UTF-8 兜底；
+  JSON Feed 强制 UTF-8（RFC 8259 §8.1，按头声明的编码解反而会解坏）。
+  编码名不认识时退 UTF-8，不让抓取失败。用例见 `src/__tests__/feed-decode.test.ts`。
+- **注**：XML 声明必须是纯 ASCII（XML 1.0 §4.3.3），所以扫声明时按 `latin1` 读字节是安全的。
+
 ### 删除订阅源后，用户那边「列表里还在、点进去空白」（**该场景已不存在**）
 
 旧模型里一个 feed 的内容散在五处（注册表、水位表、`bot_feeds`、各用户库、共享源库），

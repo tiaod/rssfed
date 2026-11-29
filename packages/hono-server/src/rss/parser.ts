@@ -387,7 +387,7 @@ async function decodeOne(body: Buffer, enc: string): Promise<Buffer> {
 }
 
 /**
- * 按 Content-Encoding 解压响应体。
+ * 按 `Content-Encoding` 解压响应体。
  * 头里可能有多层编码（`gzip, br`），按声明的逆序逐层解。
  */
 async function decodeContent(body: Buffer, encoding: string | undefined): Promise<Buffer> {
@@ -400,6 +400,70 @@ async function decodeContent(body: Buffer, encoding: string | undefined): Promis
   let out = body
   for (const enc of layers) out = await decodeOne(out, enc)
   return out
+}
+
+/**
+ * 从 `Content-Type: text/xml; charset=GBK` 里取 charset。
+ *
+ * 只认参数部分，不用 `includes("charset")` —— 那样 `text/xml; profile="charset=x"` 之类
+ * 也会命中。取不到返回 null。
+ */
+export function charsetFromContentType(contentType: string | undefined): string | null {
+  if (!contentType) return null
+  const match = /;\s*charset\s*=\s*"?([^";]+)"?/i.exec(contentType)
+  const value = match?.[1]?.trim()
+  return value ? value : null
+}
+
+/**
+ * 从 XML 声明的 `encoding="..."` 里取编码。
+ *
+ * 响应体此时还是**字节**（没解码过），所以这里按 ASCII/latin1 读头部是安全的：
+ * XML 声明必须是纯 ASCII（XML 1.0 §4.3.3），非 ASCII 字节不可能出现在它里面。
+ * 只看前 1024 字节，避免为一个声明扫整个响应体。
+ */
+export function charsetFromXmlDeclaration(body: Buffer): string | null {
+  const head = body.subarray(0, 1024).toString("latin1")
+  const match = /<\?xml[^>]*\bencoding\s*=\s*["']([^"']+)["']/i.exec(head)
+  const value = match?.[1]?.trim()
+  return value ? value : null
+}
+
+/**
+ * 把字节解码成文本 —— **订阅源抓取里唯一正确的解码入口**。
+ *
+ * 原先这里是 `body.toString("utf-8")`，等于把「GBK/GB2312 的源」直接解成乱码，
+ * 而且乱码在入库后不可逆（`content` 已经被写坏了）。这不是理论问题：中文 RSS 里
+ * GBK 存量很大，实测一个 `encoding="gb2312"` 的源进库后标题是 `���ı���`。
+ *
+ * 解码顺序（对齐 Miniflux 的 `encoding.NewCharsetReader`）：
+ *   1. `Content-Type` 的 `charset` 参数 —— HTTP 头优先于文档内的声明（RFC 7231 §3.1.2.2）；
+ *   2. XML 声明的 `encoding` —— 头部没带时用它（绝大多数 RSS 靠这个）；
+ *   3. JSON Feed 的 UTF-8 —— JSON 规范（RFC 8259 §8.1）只有 UTF-8，按头声明的编码解会解坏；
+ *   4. 兜底 UTF-8。
+ *
+ * 解码器不认识该编码（`RangeError`）时不抛：退回 UTF-8。宁可显示成乱码，
+ * 也不要让整个源的抓取失败 —— 这与「解析失败只影响一个 job」的口径一致。
+ *
+ * `TextDecoder` 在 Node 里默认 `fatal: false`，非法字节会变成 U+FFFD 而不是抛错，
+ * 所以这里不需要额外的容错分支。
+ */
+export function decodeFeedBody(body: Buffer, contentType: string | undefined): string {
+  const declared = charsetFromContentType(contentType)
+
+  // JSON Feed 强制 UTF-8：头部若声明了别的编码（少见但存在），按它解反而会破坏内容
+  const isJson = /^application\/(?:feed\+)?json/i.test(contentType ?? "")
+  const charset = isJson ? "utf-8" : (declared ?? charsetFromXmlDeclaration(body) ?? "utf-8")
+
+  // 已经是最常见的编码就别构造解码器（绝大多数源走这条）
+  if (/^utf-?8$/i.test(charset)) return body.toString("utf-8")
+
+  try {
+    return new TextDecoder(charset, { fatal: false }).decode(body)
+  } catch {
+    // 编码名非法/不被 ICU 支持：退 UTF-8，抓取继续
+    return body.toString("utf-8")
+  }
 }
 
 /** 一次 HTTP 取数的原始结果（body 仍是压缩态，重定向/304 时为空） */
@@ -612,7 +676,9 @@ async function fetchFeedWithRedirects(
   const body = await decodeContent(res.body, headerValue(res.headers["content-encoding"]))
   return {
     notModified: false,
-    content: body.toString("utf-8"),
+    // 必须按声明编码解码，不能直接 toString("utf-8")：GBK/GB2312 的源会整篇乱码入库，
+    // 而入库后不可逆。见 decodeFeedBody。
+    content: decodeFeedBody(body, headerValue(res.headers["content-type"])),
     etag: headerValue(res.headers.etag),
     lastModified: headerValue(res.headers["last-modified"]),
     validatorUrl: url,
