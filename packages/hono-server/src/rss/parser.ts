@@ -40,6 +40,24 @@ const PREFER_DIRECT = (process.env.RSS_FETCH_PREFER || process.env.rss_fetch_pre
 export const httpAgent = PROXY ? new HttpProxyAgent(PROXY, { keepAlive: true }) : guardedHttpAgent
 export const httpsAgent = PROXY ? new HttpsProxyAgent(PROXY, { keepAlive: true }) : guardedHttpsAgent
 
+/**
+ * 本轮实际要用的 agent —— **直连时必须回落到受保护的 agent**。
+ *
+ * 踩过的坑：这里原先写的是 `useProxy ? (isHttps ? httpsAgent : httpAgent) : undefined`，
+ * 于是「没配 RSS_FETCH_PROXY」（自建常态）时 `agent` 是 `undefined`，Node 用全局 agent
+ * 发请求、**根本不走 `guardLookup`** —— ssrf-guard.ts 里那套防 DNS rebinding 的
+ * 核心机制在整条抓取链路上是死代码，只剩 `assertFetchableUrl()` 的「先解析后请求」
+ * 单次检查（正是该文件开头批评的 TOCTOU 写法）。实测：一次真实抓取里
+ * `guardLookup` 命中 0 次、全局 agent 命中 1 次。
+ *
+ * 配置了代理时 IP 由代理解析，本地 lookup 拦不到，那条路径只能靠前置检查
+ * （边界见 ssrf-guard.ts 的文件头）。
+ */
+export function fetchAgentFor(useProxy: boolean, isHttps: boolean): http.Agent | undefined {
+  if (useProxy) return isHttps ? httpsAgent : httpAgent
+  return isHttps ? guardedHttpsAgent : guardedHttpAgent
+}
+
 // 自建 RSSHub 是运维显式配置的抓取目标，改写产物要能连通（见 ssrf-guard.ts 的 trustedEndpoints）
 allowTrustedEndpoint(rssHubBaseUrl)
 
@@ -479,7 +497,7 @@ interface RawResponse {
  */
 function requestOnce(url: string, useProxy: boolean, extraHeaders: http.OutgoingHttpHeaders): Promise<RawResponse> {
   const isHttps = url.startsWith("https")
-  const agent = useProxy ? (isHttps ? httpsAgent : httpAgent) : undefined
+  const agent = fetchAgentFor(useProxy, isHttps)
 
   return new Promise((resolve, reject) => {
     const mod = isHttps ? https : http

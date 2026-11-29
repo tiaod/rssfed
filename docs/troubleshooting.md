@@ -266,14 +266,46 @@
   到 `127.0.0.1`）。这里对齐 Miniflux 的 `Dialer.Control` 思路——校验放在 **Node 的
   `lookup` 回调**里（`rss/ssrf-guard.ts` 的 `GuardedHttpAgent`），**被检查的 IP 就是要连接的
   IP**，中间没有二次解析的窗口。（Go 用 `Control`，Node 用 `lookup`，语义等价。）
+- **⚠️ 这个 `lookup` 钩子曾经是死代码**（2026-11 修掉，见下面「抓取直连没走受保护的 agent」）。
+  只写对 `ssrf-guard.ts` 是不够的，调用方必须**真的用上**那个 agent ——
+  回归用例 `src/__tests__/fetch-agent.test.ts` 钉的就是这件事。
 - **本地 RSSHub 为什么不受影响**：校验只作用于**用户提交的原始 URL**，在
   `rewriteRssHubUrl()` **之前**执行；`RSSHUB_BASE_URL` 会被自动登记为可信端点
   （`allowTrustedEndpoint`），改写产物豁免。若反过来先改写再校验，本地 RSSHub 上的
   所有源会一起失效。
+- **可信端点按 `协议://host:port` 精确匹配，不认裸主机名**：早先 `allowTrustedEndpoint`
+  同时登记了 `host:port` 和裸 hostname，而豁免判断优先命中裸的。结果是
+  「配了 `RSSHUB_BASE_URL=http://localhost:1200`」（文档推荐配置）就等于把同一台主机上的
+  CouchDB(5984)、Redis(6379)、SeaweedFS(8888) 一起放行 —— 每个注册用户都白拿一个内网
+  探测入口（实测 `http://localhost:5984/_all_dbs` 被判 ALLOWED）。现在端口与协议都进 key。
 - **残余边界**：配置了 `RSS_FETCH_PROXY` 时，目标 IP 由代理服务器解析，本地 `lookup`
   拦不到——那条路径只剩「拒绝 URL 里直接写内网 IP」的前置检查。代理本身必须可信。
 - **开关**：`SSRF_GUARD_ALLOW_PRIVATE=1` 放行全部内网地址，**仅供测试**（单测大量依赖
   `127.0.0.1` 的临时 HTTP 服务，见 `vitest.config.ts`）。生产开启等于这层防护不存在。
+
+### 抓取直连没走受保护的 agent（SSRF 防护整体失效）
+
+- **现象**：没有外在现象。服务正常、抓取正常、日志正常 —— 这套防护失效是**静默**的。
+- **原因**：`rss/parser.ts` 的 `requestOnce` 写的是
+  `const agent = useProxy ? (isHttps ? httpsAgent : httpAgent) : undefined`。
+  没配 `RSS_FETCH_PROXY` 时（自建常态）`useProxy` 恒为 false，`agent` 就是 `undefined`，
+  Node 用全局 agent 发请求 —— `ssrf-guard.ts` 里 `GuardedHttpAgent` 的 `lookup` 钩子
+  **一次都不会被调用**。直连路径上只剩 `assertFetchableUrl()` 那次「先解析、再请求」的
+  检查，而它正是 `ssrf-guard.ts` 文件头点名批评的 TOCTOU 写法：DNS rebinding 可以
+  第一次解析到公网（通过检查）、第二次解析到内网（真正连接）。
+  同一处写法在 `images/fetch.ts` 的 `httpGet` 里也有一份。
+- **为什么没被发现**：`ssrf-guard.test.ts` 里那条「真正建连时拦下内网目标」是**直接**
+  `http.get(..., { agent: guardedHttpAgent })`，验证的是 agent 本身好用，
+  而不是**抓取链路有没有用它**。两个文件各自都是对的，缺的是它们之间的那一环。
+- **怎么发现的**：给 `guardedHttpAgent.createConnection` 和 `http.globalAgent.createConnection`
+  各包一层计数，跑一次真实 `fetchFeed`，实测输出
+  `guardPaths= 0  defaultGlobalAgentPaths= 1`。
+- **解法**：新增 `fetchAgentFor(useProxy, isHttps)`，直连时回落到
+  `guardedHttpAgent` / `guardedHttpsAgent`；feed 抓取与图片下载共用它。
+  回归用例 `src/__tests__/fetch-agent.test.ts` 断言「guard 路径 >0 且全局 agent ==0」
+  （已验证：把旧写法改回去，这条用例立刻失败）。
+- **教训**：安全模块**写完 ≠ 接上**。凡是「在库内部生效」的防护，都要有一条从**真实
+  调用入口**出发的用例，而不是只测库自己的函数。
 
 ### 中文源抓进来全是乱码（`body.toString("utf-8")`）
 

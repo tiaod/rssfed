@@ -22,7 +22,7 @@ import { afterAll, describe, expect, it } from "vitest"
 const savedFlag = process.env.SSRF_GUARD_ALLOW_PRIVATE
 delete process.env.SSRF_GUARD_ALLOW_PRIVATE
 
-const { assertFetchableUrl, guardedHttpAgent, isBlockedIp } = await import("../rss/ssrf-guard")
+const { allowTrustedEndpoint, assertFetchableUrl, guardedHttpAgent, isBlockedIp } = await import("../rss/ssrf-guard")
 
 afterAll(() => {
   if (savedFlag === undefined) delete process.env.SSRF_GUARD_ALLOW_PRIVATE
@@ -116,5 +116,33 @@ describe("guardedHttpAgent", () => {
 
     expect(error).toBeTruthy()
     expect(error?.message).toMatch(/内网|保留/)
+  })
+})
+
+describe("可信端点只放行登记的那一个端口", () => {
+  it("登记 localhost:1200 之后，同主机的其它端口仍然被拦", async () => {
+    // 回归：原先 trustedEndpoints 里同时塞了「裸 hostname」，于是登记自建 RSSHub
+    // （RSSHUB_BASE_URL=http://localhost:1200，文档里的推荐配置）等于把 localhost 上
+    // 的 CouchDB(5984) / Redis(6379) / SeaweedFS(8888) 一起放行 —— 每个注册用户
+    // 都拿到了一个内网探测入口。端口必须参与匹配。
+    allowTrustedEndpoint("http://localhost:1200")
+
+    await expect(assertFetchableUrl("http://localhost:1200/smzdm/haowen/1")).resolves.toBeUndefined()
+    await expect(assertFetchableUrl("http://localhost:5984/_all_dbs")).rejects.toThrow(/内网|保留/)
+    await expect(assertFetchableUrl("http://localhost:6379/")).rejects.toThrow(/内网|保留/)
+    await expect(assertFetchableUrl("http://localhost:8888/buckets")).rejects.toThrow(/内网|保留/)
+  })
+
+  it("https 端点按 443 归一化，不会顺带放行 http 的默认端口", async () => {
+    // 用 127.0.0.1 而不是随便一个不存在的域名：域名解析失败时 isBlockedHost 返回 false
+    // （「不能把 DNS 抖动变成源永久不可用」），那样断言会因为「域名压根不存在」而通过，
+    // 证明不了端口/协议归一化。用与上一个用例**不同**的主机，避免共享的
+    // trustedEndpoints 里已经登记过 http://localhost:1200 干扰本用例。
+    allowTrustedEndpoint("https://127.0.0.1:1200")
+    await expect(assertFetchableUrl("https://127.0.0.1:1200/feed")).resolves.toBeUndefined()
+    // 同一端口的明文服务没被登记：协议进 key 之后必须拦住
+    await expect(assertFetchableUrl("http://127.0.0.1:1200/feed")).rejects.toThrow(/内网|保留/)
+    // https 的默认端口是 443，不是 1200
+    await expect(assertFetchableUrl("https://127.0.0.1/feed")).rejects.toThrow(/内网|保留/)
   })
 })

@@ -1,7 +1,7 @@
 import http from "node:http"
 import https from "node:https"
 import sharp from "sharp"
-import { httpAgent, httpsAgent, withProxyFallback } from "../rss/parser"
+import { fetchAgentFor, withProxyFallback } from "../rss/parser"
 import { assertFetchableUrl } from "../rss/ssrf-guard"
 import { envInt } from "../env"
 import { withImageSlot } from "./concurrency"
@@ -113,7 +113,9 @@ function httpGet(url: string, maxBytes: number | undefined, useProxy: boolean): 
   return new Promise((resolve, reject) => {
     const isHttps = url.startsWith("https:")
     const mod = isHttps ? https : http
-    const agent = useProxy ? (isHttps ? httpsAgent : httpAgent) : undefined
+    // 与 feed 抓取共用同一条 agent 选择：直连必须走带 lookup 校验的 agent，
+    // 否则正文图片 URL（订阅源内容，攻击者可控）只受前置检查约束，见 rss/parser.ts 的 fetchAgentFor
+    const agent = fetchAgentFor(useProxy, isHttps)
     // 只让第一个结果生效：主动断开连接后还会冒出 error/close 事件，不能覆盖已定结论
     let settled = false
     const fail = (err: Error): void => {

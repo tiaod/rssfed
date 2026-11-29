@@ -78,24 +78,47 @@ const BLOCKED_V6: [string, number][] = [
  */
 const trustedEndpoints = new Set<string>()
 
-/** 登记一个可信抓取端点（host[:port]）；传空则忽略 */
+/**
+ * 端点 key：`协议://host:port`。
+ *
+ * 端口空值按协议取默认值（443/80），协议也必须进 key —— `https://localhost:1200`
+ * 与 `http://localhost:1200` 是两台不同的服务，只按 host:port 匹配会把 https 的
+ * 可信登记顺带用到同端口的明文服务上。
+ */
+function endpointKey(hostname: string, port: string | number | undefined, protocol: string): string {
+  const scheme = protocol === "https:" ? "https" : "http"
+  const raw = typeof port === "number" ? String(port) : (port ?? "")
+  const finalPort = raw !== "" ? raw : (scheme === "https" ? "443" : "80")
+  return `${scheme}://${hostname.toLowerCase().replace(/^\[|\]$/g, "")}:${finalPort}`
+}
+
+/**
+ * 登记一个可信抓取端点（host[:port]）；传空则忽略。
+ *
+ * **只登记 `host:port`，不登记裸 hostname**。裸 hostname 一旦进集合，
+ * 「登记 localhost:1200 的自建 RSSHub」就等于把 `localhost:5984`（CouchDB）、
+ * `localhost:6379`（Redis）、`localhost:8888`（SeaweedFS）一起放行 ——
+ * 而 `RSSHUB_BASE_URL=http://localhost:1200` 正是文档里的推荐配置，
+ * 等于默认给每个注册用户开了一个内网探测入口。端口必须参与匹配。
+ */
 export function allowTrustedEndpoint(urlOrHost: string | undefined | null): void {
   if (!urlOrHost) return
   try {
     const parsed = urlOrHost.includes("://") ? new URL(urlOrHost) : new URL(`http://${urlOrHost}`)
-    trustedEndpoints.add(`${parsed.hostname.toLowerCase()}:${parsed.port || (parsed.protocol === "https:" ? "443" : "80")}`)
-    trustedEndpoints.add(parsed.hostname.toLowerCase())
+    trustedEndpoints.add(endpointKey(parsed.hostname, parsed.port, parsed.protocol))
   } catch {
     // 配置写错不该让进程起不来：忽略，后续请求会以普通抓取失败的形式暴露
   }
 }
 
-/** 该 host（可带端口）是否属于可信端点 */
-function isTrustedHost(hostname: string, port?: string | number): boolean {
-  const host = hostname.toLowerCase()
-  if (trustedEndpoints.has(host)) return true
-  if (port !== undefined && port !== "") return trustedEndpoints.has(`${host}:${port}`)
-  return false
+/**
+ * 该 host:port 是否属于可信端点。
+ *
+ * 端口缺失时**不**退化成「匹配任意端口」：调用方应当传协议默认端口（见 normalizePort），
+ * 拿不到端口就按不可信处理（宁可让 RSSHub 抓取失败，也不要静默放行整台内网主机）。
+ */
+function isTrustedHost(hostname: string, port: string | number | undefined, protocol: string): boolean {
+  return trustedEndpoints.has(endpointKey(hostname, port, protocol))
 }
 
 /**
@@ -222,7 +245,7 @@ export async function assertFetchableUrl(rawUrl: string): Promise<void> {
     throw new Error(`只支持 http/https: ${parsed.protocol}`)
   }
   // 可信端点（自建 RSSHub 的改写产物、以及它自己的重定向）放行
-  if (isTrustedHost(parsed.hostname, parsed.port)) return
+  if (isTrustedHost(parsed.hostname, parsed.port, parsed.protocol)) return
   if (await isBlockedHost(parsed.hostname)) {
     throw new Error(`拒绝访问内网/保留地址: ${parsed.hostname}`)
   }
@@ -232,30 +255,41 @@ export async function assertFetchableUrl(rawUrl: string): Promise<void> {
  * 给 Agent 装上 `lookup` 校验 —— 防 DNS rebinding 的核心那一步。
  *
  * 语义与 Miniflux 的 `Dialer.Control` 一致：**被检查的 IP 就是要连接的 IP**。
+ *
+ * 端口必须由**建连参数**闭包带进来，不能从 `lookup` 的参数里取：Node 传给 `lookup`
+ * 的只有主机名与查询选项，没有端口。可信端点的豁免是 `host:port` 精确匹配，
+ * 拿不到端口就只能按不可信处理（否则 RSSHub 的豁免会重新退化成「整台主机放行」）。
  */
-function guardLookup(
-  hostname: string,
-  options: dns.LookupOptions,
-  callback: (err: NodeJS.ErrnoException | null, address: string | dns.LookupAddress[], family?: number) => void,
-): void {
-  dns.lookup(hostname, options, (err, address, family) => {
-    if (err) return callback(err, address as string, family)
-    // 可信端点（自建 RSSHub）豁免：改写产物必须能连通
-    if (isTrustedHost(hostname)) return callback(null, address, family)
-    const list = Array.isArray(address)
-      ? address.map((a) => a.address)
-      : [address as string]
-    for (const ip of list) {
-      if (isBlockedIp(ip)) {
-        return callback(
-          Object.assign(new Error(`拒绝连接内网/保留地址: ${hostname} -> ${ip}`), { code: "ESSRFBLOCKED" }),
-          address as string,
-          family,
-        )
+function makeGuardLookup(port: string | number | undefined, protocol: string) {
+  return function guardLookup(
+    hostname: string,
+    options: dns.LookupOptions,
+    callback: (err: NodeJS.ErrnoException | null, address: string | dns.LookupAddress[], family?: number) => void,
+  ): void {
+    dns.lookup(hostname, options, (err, address, family) => {
+      if (err) return callback(err, address as string, family)
+      // 可信端点（自建 RSSHub 的某一个端口）豁免：改写产物必须能连通
+      if (isTrustedHost(hostname, port, protocol)) return callback(null, address, family)
+      const list = Array.isArray(address)
+        ? address.map((a) => a.address)
+        : [address as string]
+      for (const ip of list) {
+        if (isBlockedIp(ip)) {
+          return callback(
+            Object.assign(new Error(`拒绝连接内网/保留地址: ${hostname} -> ${ip}`), { code: "ESSRFBLOCKED" }),
+            address as string,
+            family,
+          )
+        }
       }
-    }
-    callback(null, address, family)
-  })
+      callback(null, address, family)
+    })
+  }
+}
+
+/** 从建连参数里取出目标端口（Node 保证 connect 时 port 存在，兜底到协议默认值） */
+function connectionPort(options: { port?: string | number | null }, protocol: string): string | number | undefined {
+  return options.port ?? (protocol === "https:" ? 443 : 80)
 }
 
 /** 带 SSRF 校验的 http.Agent（覆盖 createConnection 注入上面的 lookup） */
@@ -267,7 +301,7 @@ export class GuardedHttpAgent extends http.Agent {
     // 注入 lookup：Agent 建 socket 时走它，于是"检查的 IP"就是"连接的 IP"。
     // 签名沿用 Node 的 ClientRequestArgs（比 NetConnectOpts 宽，强转在内部完成）。
     return super.createConnection(
-      { ...options, lookup: guardLookup } as import("node:http").ClientRequestArgs,
+      { ...options, lookup: makeGuardLookup(connectionPort(options, "http:"), "http:") } as import("node:http").ClientRequestArgs,
       callback,
     )
   }
@@ -280,7 +314,7 @@ export class GuardedHttpsAgent extends https.Agent {
     callback?: (err: Error | null, stream: import("node:stream").Duplex) => void,
   ): import("node:stream").Duplex | null | undefined {
     return super.createConnection(
-      { ...options, lookup: guardLookup } as import("node:http").ClientRequestArgs,
+      { ...options, lookup: makeGuardLookup(connectionPort(options, "https:"), "https:") } as import("node:http").ClientRequestArgs,
       callback,
     )
   }
