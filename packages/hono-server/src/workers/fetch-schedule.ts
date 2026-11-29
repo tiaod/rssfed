@@ -39,6 +39,14 @@ export interface FeedScheduleState {
    * `false` = 每轮都整份下载（用更激进的降频）；`null`/`undefined`（老数据、从未抓过）= 按有验证器处理。
    */
   hasFetchValidators?: boolean | null
+  /**
+   * 源站明确要求「这个时刻之前别再来」—— 由 `Retry-After`（429/503）或 RSS `<ttl>`、
+   * `Cache-Control: max-age`、`Expires` 算出。
+   *
+   * 这个字段**优先于**自适应降频与错误退避：源站自己说的节奏比我们的推测可靠。
+   * 它是绝对时刻而不是间隔，因为算的时候已经知道「从什么时候开始等」了。
+   */
+  nextCheckAt?: Date | null
 }
 
 export interface FetchScheduleOptions {
@@ -103,6 +111,12 @@ export function fetchIntervalMs(state: FeedScheduleState, opts: FetchScheduleOpt
 
 /** 本轮是否应该为该源入队抓取任务 */
 export function isFeedDue(state: FeedScheduleState, opts: FetchScheduleOptions, nowMs = Date.now()): boolean {
+  // 源站要求的时间窗没到就一律不抓 —— 优先级高于「从未抓过」「自适应降频」「错误退避」。
+  // 必须排在 lastFetchedAt 判空**之前**：首次抓取也可能撞上限流（429 会写下时间窗，
+  // 而那时 lastFetchedAt 可能还没落库），否则一个新订阅会立刻无视源站的拒绝再打一次。
+  // 这里也**不**给 tick 容差（见下面 interval 分支的说明），因为「早一个 tick」正是
+  // 源站明确拒绝的那件事；宁可晚一个 tick 再抓。
+  if (state.nextCheckAt && nowMs < state.nextCheckAt.getTime()) return false
   if (!state.lastFetchedAt) return true // 从未抓过：立刻抓
   const interval = fetchIntervalMs(state, opts, nowMs)
   // 所有档位都是基础间隔的整数倍，而调度器每 baseIntervalMs 才检查一次。
@@ -123,4 +137,125 @@ export function feedJitterMs(feedId: string, spanMs: number): number {
   let hash = 0
   for (let i = 0; i < feedId.length; i++) hash = (hash * 31 + feedId.charCodeAt(i)) >>> 0
   return hash % spanMs
+}
+
+// ── 源站自己声明的节奏（Retry-After / ttl / Cache-Control / Expires） ──────────
+
+/**
+ * `Retry-After` 的上限。
+ *
+ * 源站可以随便写 `Retry-After: 31536000`（一年）。照单全收等于把这个源永久停掉，
+ * 而且用户没有任何入口能看出来它为什么不动（订阅状态只显示"上次抓取时间"）。
+ * 对齐 Miniflux 的 `SCHEDULER_ROUND_ROBIN_MAX_INTERVAL`（默认 24h）：
+ * 超过就按上限算，下一轮仍会重试。
+ */
+export const MAX_RETRY_AFTER_MS = 24 * HOUR
+
+/**
+ * 解析 `Retry-After` 头（RFC 9110 §10.2.3），返回**毫秒数**；解析不了返回 null。
+ *
+ * 两种格式都要支持：
+ *   - `Retry-After: 120`            —— delta-seconds
+ *   - `Retry-After: Fri, 31 Dec 1999 23:59:59 GMT` —— HTTP-date
+ *
+ * 负数/非整数一律当无效：`Retry-After: -5` 没有任何语义，按"没给"处理比按"立刻重试"安全。
+ */
+export function parseRetryAfter(value: string | undefined | null, nowMs = Date.now()): number | null {
+  if (typeof value !== "string") return null
+  const raw = value.trim()
+  if (!raw) return null
+
+  // 纯数字 = delta-seconds。用正则而不是 Number()：后者会把 "1e3" / " 12 " / "0x10"
+  // 也当数字收下，而 HTTP 头里只允许十进制非负整数。
+  if (/^\d+$/.test(raw)) {
+    const seconds = Number.parseInt(raw, 10)
+    if (!Number.isFinite(seconds) || seconds < 0) return null
+    return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS)
+  }
+
+  // 带符号的数字（`-5` / `+5`）既不是合法的 delta-seconds，也解析不成日期 ——
+  // 交给 Date.parse 之前先挡掉，否则 `Date.parse("-5")` 在某些实现里会被当成日期片段。
+  if (/^[+-]/.test(raw)) return null
+
+  // HTTP-date（IMf-fixdate 为主，也容忍 RFC 850 / asctime —— Date.parse 认这些）
+  const at = Date.parse(raw)
+  if (!Number.isFinite(at)) return null
+  // HTTP-date 已经是过去的时间点 = 源站在说"早就可以抓了"，按 0 处理（不要返回负数）。
+  // 注意这与下面 `-5` 的处置不同：负的 delta-seconds 不是合法输入，见上面的说明。
+  const delta = at - nowMs
+  if (delta <= 0) return 0
+  return Math.min(delta, MAX_RETRY_AFTER_MS)
+}
+
+/**
+ * 从响应头解析出「下次最早什么时候可以再抓」，返回毫秒间隔；没有任何声明时返回 null。
+ *
+ * 三项取 **max**（对齐 Miniflux 的 `max(feedTTL, cacheControlMaxAge, expires)`）：
+ * 任何一个说"还早"都该等。
+ *
+ * 注意 `Cache-Control: no-cache` / `no-store` 这类**不是** max-age，不该被当成"立刻抓"
+ * —— 它们只是禁止缓存正文，与轮询频率无关。所以这里只认 `max-age=N`。
+ */
+export function parseServerPacing(
+  headers: {
+    "retry-after"?: string | string[]
+    "cache-control"?: string | string[]
+    "expires"?: string | string[]
+  },
+  nowMs = Date.now(),
+): number | null {
+  const one = (v: string | string[] | undefined): string | undefined =>
+    (Array.isArray(v) ? v[0] : v)
+
+  const candidates: number[] = []
+
+  const retryAfter = parseRetryAfter(one(headers["retry-after"]), nowMs)
+  if (retryAfter !== null) candidates.push(retryAfter)
+
+  const cacheControl = one(headers["cache-control"])
+  if (cacheControl) {
+    const match = /(?:^|,)\s*max-age\s*=\s*(\d+)/i.exec(cacheControl)
+    if (match?.[1]) {
+      const seconds = Number.parseInt(match[1], 10)
+      if (Number.isFinite(seconds) && seconds >= 0) {
+        candidates.push(Math.min(seconds * 1000, MAX_RETRY_AFTER_MS))
+      }
+    }
+  }
+
+  // Expires 为 "0" 或 "-1" 是历史遗留的"不要缓存"写法，不是时间点（Miniflux 同样特判掉）
+  const expires = one(headers["expires"])
+  if (expires && expires !== "0" && expires !== "-1") {
+    const at = Date.parse(expires)
+    if (Number.isFinite(at)) {
+      const delta = at - nowMs
+      if (delta > 0) candidates.push(Math.min(delta, MAX_RETRY_AFTER_MS))
+    }
+  }
+
+  return candidates.length > 0 ? Math.max(...candidates) : null
+}
+
+/**
+ * RSS `<ttl>`（分钟）→ 毫秒；缺失或非法返回 null。
+ *
+ * `<ttl>` 是 RSS 0.91/2.0 里源站自报的"建议缓存分钟数"，很多新闻站会写 60。
+ * 它是**建议**不是承诺，所以同样受 MAX_RETRY_AFTER_MS 封顶。
+ */
+export function parseFeedTtl(ttl: unknown): number | null {
+  if (ttl === undefined || ttl === null) return null
+  const minutes = typeof ttl === "number" ? ttl : Number.parseInt(String(ttl).trim(), 10)
+  if (!Number.isFinite(minutes) || minutes <= 0) return null
+  return Math.min(minutes * MINUTE, MAX_RETRY_AFTER_MS)
+}
+
+/**
+ * 把"源站声明的等待时长"折算成绝对时刻。
+ *
+ * 单独抽出来是因为 `nextCheckAt` 存的是**绝对时刻**：算的时候必须用同一个 now 基准，
+ * 否则「间隔」与「时刻」的换算会差出 job 的执行耗时。
+ */
+export function nextCheckAtFrom(intervalMs: number | null, nowMs = Date.now()): Date | null {
+  if (intervalMs === null || !Number.isFinite(intervalMs) || intervalMs <= 0) return null
+  return new Date(nowMs + intervalMs)
 }

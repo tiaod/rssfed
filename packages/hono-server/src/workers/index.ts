@@ -6,8 +6,9 @@ import { connection, createWorkerConnection } from "./connection"
 import { envInt } from "../env"
 import { fetchOwnerFeed, normalizeRetention } from "../services/owner-fetch"
 import { mergeSourceSchedule, readSchedule } from "../services/owner-schedule"
-import { isFeedDue, feedJitterMs, type FetchScheduleOptions } from "./fetch-schedule"
+import { isFeedDue, fetchIntervalMs, feedJitterMs, nextCheckAtFrom, type FetchScheduleOptions } from "./fetch-schedule"
 import { parseSubscription, normalizeFeedUrl, type ParsedSubscription } from "../couchdb/subscription-doc"
+import { HttpStatusError } from "../rss/parser"
 import { collectScheduleTargets } from "../services/owner-platform"
 import { listBotSubscribers, syncBotEntriesToUser } from "../services/bot-subscription-sync"
 import { recordFetchRound } from "../services/timeline-events"
@@ -136,6 +137,10 @@ export async function runFetchJob(job: Job<FetchJobData>): Promise<{
       errorStreak: 0,
       hasValidators,
       retentionEntries,
+      // 源站自己声明的节奏优先于自适应降频：<ttl> / Cache-Control / Expires 说"60 分钟内
+      // 别来"就真的别来。没有声明时置 null —— 必须显式清掉，否则一个已经恢复正常的源
+      // 会被上一轮（限流时）写下的时间窗一直压着。
+      nextCheckAt: nextCheckAtFrom(result.serverPacingMs ?? null, startedAt.getTime())?.toISOString() ?? null,
     })
 
     if (result.newEntries > 0 || result.trimmed > 0) {
@@ -165,11 +170,21 @@ export async function runFetchJob(job: Job<FetchJobData>): Promise<{
     }
   } catch (err) {
     const previous = entry?.errorStreak ?? 0
+    // 源站明确说了「等到 X 点」（429/503 + Retry-After）：按它说的等，不要再叠加
+    // 自己的 errorStreak 退避。两者取**更晚**的那个，因为目的都是"别现在再来"。
+    const serverWaitMs = err instanceof HttpStatusError ? err.retryAfterMs : undefined
+    const backoffMs = fetchIntervalMs(
+      { lastFetchedAt: null, lastNewEntryAt: null, createdAt: null, errorMessage: err instanceof Error ? err.message : "error", errorStreak: previous + 1 },
+      fetchScheduleOptions,
+      startedAt.getTime(),
+    )
+    const waitMs = Math.max(serverWaitMs ?? 0, backoffMs)
     await mergeSourceSchedule(ownerDbName, feedId, {
       // 失败也算"抓过一次"，否则坏源会被同一轮反复重试
       lastFetchedAt: startedAt.toISOString(),
       lastErrorAt: startedAt.toISOString(),
       errorStreak: previous + 1,
+      nextCheckAt: nextCheckAtFrom(waitMs, startedAt.getTime())?.toISOString() ?? null,
     }).catch(() => {})
     // 失败同样记进本轮：同步日志里「失败 N 个源」就是靠这一行
     fetchRounds.note(roundKey(owner.kind, owner.id), roundToken, { failures: 1 })
@@ -460,6 +475,8 @@ async function runScheduleRound(): Promise<void> {
         errorMessage: entry?.errorStreak && entry.errorStreak > 0 ? "error" : null,
         errorStreak: entry?.errorStreak ?? 0,
         hasFetchValidators: entry?.hasValidators ?? null,
+        // 源站声明的"别再来"时间窗（Retry-After / ttl / Cache-Control），见 fetch-schedule.ts
+        nextCheckAt: entry?.nextCheckAt ? new Date(entry.nextCheckAt) : null,
       }, fetchScheduleOptions, now)
     })
 

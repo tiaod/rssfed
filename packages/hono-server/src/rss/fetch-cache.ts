@@ -68,10 +68,18 @@ export interface CachedFeed {
   meta: FetchCacheMeta
   /** true = 没有发网络请求，直接用的缓存 */
   fromCache: boolean
+  /**
+   * 这次响应里源站声明的节奏（`Cache-Control: max-age` / `Expires`，毫秒）。
+   *
+   * **缓存命中时没有这个值**（undefined）：那是上一轮响应的声明，而缓存命中意味着
+   * 我们本来就没发请求、正处在 TTL 窗口里，再按旧声明压一次时间窗只会让间隔滚雪球。
+   * 只有真正发过网络请求的那一次才该更新 `nextCheckAt`。
+   */
+  serverPacingMs?: number
 }
 
 export type FetchOutcome =
-  | { ok: true, content: string, meta: FetchCacheMeta, fromCache: boolean }
+  | { ok: true, content: string, meta: FetchCacheMeta, fromCache: boolean, serverPacingMs?: number }
   | { ok: false, error: unknown }
 
 function sha256(text: string): string {
@@ -171,7 +179,12 @@ export async function getFeedContent(
   inflight.set(url, task)
   const result = await task
   if (!result.ok) throw result.error
-  return { content: result.content, meta: result.meta, fromCache: result.fromCache }
+  return {
+    content: result.content,
+    meta: result.meta,
+    fromCache: result.fromCache,
+    ...(result.serverPacingMs !== undefined ? { serverPacingMs: result.serverPacingMs } : {}),
+  }
 }
 
 async function runFetch(url: string, deps: FetchCacheDeps): Promise<FetchOutcome> {
@@ -255,7 +268,11 @@ async function runFetch(url: string, deps: FetchCacheDeps): Promise<FetchOutcome
     bodyBytes: Buffer.byteLength(content, "utf-8"),
   }
   await writeMeta(store, meta).catch(() => {})
-  return { ok: true, content, meta, fromCache: false }
+  // 只有真发过请求的那一次才带上源站节奏（见 CachedFeed.serverPacingMs 的说明）
+  return {
+    ok: true, content, meta, fromCache: false,
+    ...(fetched.serverPacingMs !== undefined ? { serverPacingMs: fetched.serverPacingMs } : {}),
+  }
 }
 
 /**

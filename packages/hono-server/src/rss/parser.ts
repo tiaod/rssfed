@@ -8,6 +8,7 @@ import { HttpsProxyAgent } from "https-proxy-agent"
 import { rewriteRssHubUrl, rssHubBaseUrl } from "./rsshub"
 import { allowTrustedEndpoint, assertFetchableUrl, guardedHttpAgent, guardedHttpsAgent } from "./ssrf-guard"
 import { envInt } from "../env"
+import { parseRetryAfter, parseServerPacing } from "../workers/fetch-schedule"
 
 /**
  * 抓取专用代理（只作用于订阅抓取与图片缓存）。
@@ -91,6 +92,14 @@ export interface ParsedFeed {
   description?: string
   image?: { url?: string }
   items: ParsedItem[]
+  /**
+   * RSS `<ttl>`：源站自报的「建议每隔多少分钟来取一次」。
+   *
+   * 只有 RSS 0.91/2.0 有这个字段（Atom 没有），很多新闻站会写 60。它是**建议**不是承诺，
+   * 所以调用方折成 `nextCheckAt` 时会与 HTTP 头取最大，并受上限封顶
+   * （见 workers/fetch-schedule.ts 的 parseFeedTtl / MAX_RETRY_AFTER_MS）。
+   */
+  ttl?: number
 }
 
 export interface ParsedItem {
@@ -165,6 +174,8 @@ function normalizeRss(feed: any): ParsedFeed {
     description: feed.description,
     image: feed.image ? { url: feed.image.url } : undefined,
     items: (feed.items ?? []).map(normalizeRssItem),
+    // <ttl> 可能是数字也可能是字符串（feedsmith 按内容自动转），parseFeedTtl 两种都收
+    ...(feed.ttl !== undefined && feed.ttl !== null ? { ttl: feed.ttl } : {}),
   }
 }
 
@@ -357,10 +368,16 @@ export interface FeedValidators {
   lastModified?: string
 }
 
-/** fetchFeed 的结果：notModified 表示服务端回了 304，正文可以一个字节都不读 */
+/**
+ * fetchFeed 的结果：notModified 表示服务端回了 304，正文可以一个字节都不读。
+ *
+ * `serverPacingMs` 是**成功响应**里源站声明的节奏（`<ttl>` / `Cache-Control: max-age` /
+ * `Expires` 取最大），没有声明时为 undefined。它与 429 的 `Retry-After` 分开走：
+ * 一个是"请慢点"，一个是"现在别来"，但最终都落到同一个 `nextCheckAt` 上。
+ */
 export type FeedFetchResult =
-  | { notModified: true, etag?: string, lastModified?: string, validatorUrl?: string }
-  | { notModified: false, content: string, etag?: string, lastModified?: string, validatorUrl?: string }
+  | { notModified: true, etag?: string, lastModified?: string, validatorUrl?: string, serverPacingMs?: number }
+  | { notModified: false, content: string, etag?: string, lastModified?: string, validatorUrl?: string, serverPacingMs?: number }
 
 /** fetchParsedFeed 的结果：notModified 时没有任何条目 */
 export type ParsedFeedResult =
@@ -521,6 +538,35 @@ export function decodeFeedBody(body: Buffer, contentType: string | undefined): s
   }
 }
 
+/**
+ * 非 200 响应。
+ *
+ * 之所以不直接 `new Error("HTTP 429")`：`Retry-After` 只存在于响应头里，而错误是
+ * 从抓取层传到 worker 的唯一通道（`fetch-cache` 把 `error` 原样透传）。把它丢掉，
+ * worker 就只剩 `errorStreak` 可用 —— 于是源站明确说"等到 X 点"之后，我们仍按自己的
+ * 节奏每 15 分钟敲一次门。
+ *
+ * `status` 单独留着是为了让调用方能区分「源站限流」与「源站 404」：
+ * 前者该等，后者不该退避到 8 小时（它不会自己好），但也不该立刻重试。
+ */
+export class HttpStatusError extends Error {
+  constructor(
+    readonly status: number,
+    readonly headers: http.IncomingHttpHeaders,
+  ) {
+    super(`HTTP ${status}`)
+    this.name = "HttpStatusError"
+  }
+
+  /** 该响应声明的 `Retry-After`（毫秒）；没有或没这个头时 undefined */
+  get retryAfterMs(): number | undefined {
+    const raw = headerValue(this.headers["retry-after"])
+    if (!raw) return undefined
+    const parsed = parseRetryAfter(raw)
+    return parsed === null ? undefined : parsed
+  }
+}
+
 /** 一次 HTTP 取数的原始结果（body 仍是压缩态，重定向/304 时为空） */
 interface RawResponse {
   status: number
@@ -552,7 +598,10 @@ function requestOnce(url: string, useProxy: boolean, extraHeaders: http.Outgoing
       }
       if (status !== 200) {
         res.resume()
-        reject(new Error(`HTTP ${status}`))
+        // 带上响应头：429/503 的 `Retry-After` 要一路传到 worker，让它按源站要求的
+        // 时间窗退避（而不是自己按 errorStreak 猜）。缓存层把 error 原样透传，
+        // 所以错误对象是这两者之间唯一的载体。
+        reject(new HttpStatusError(status, res.headers))
         return
       }
       // 有 Content-Length 时先做一次零成本拒绝；没有的靠下面的流式累计兜底
@@ -711,11 +760,13 @@ async function fetchFeedWithRedirects(
   const res = await withProxyFallback(url, (useProxy) => requestOnce(url, useProxy, headers))
 
   if (res.status === 304) {
+    const pacing = parseServerPacing(res.headers)
     return {
       notModified: true,
       etag: headerValue(res.headers.etag),
       lastModified: headerValue(res.headers["last-modified"]),
       validatorUrl: url,
+      ...(pacing !== null ? { serverPacingMs: pacing } : {}),
     }
   }
   if (res.status >= 300 && res.status < 400) {
@@ -729,14 +780,18 @@ async function fetchFeedWithRedirects(
   }
 
   const body = await decodeContent(res.body, headerValue(res.headers["content-encoding"]))
+  const content = decodeFeedBody(body, headerValue(res.headers["content-type"]))
+  // 响应头声明的节奏（Cache-Control / Expires）；RSS 自己的 <ttl> 在正文里，由调用方另取
+  const pacing = parseServerPacing(res.headers)
   return {
     notModified: false,
     // 必须按声明编码解码，不能直接 toString("utf-8")：GBK/GB2312 的源会整篇乱码入库，
     // 而入库后不可逆。见 decodeFeedBody。
-    content: decodeFeedBody(body, headerValue(res.headers["content-type"])),
+    content,
     etag: headerValue(res.headers.etag),
     lastModified: headerValue(res.headers["last-modified"]),
     validatorUrl: url,
+    ...(pacing !== null ? { serverPacingMs: pacing } : {}),
   }
 }
 

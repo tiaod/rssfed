@@ -8,6 +8,7 @@ import {
 } from "../couchdb/retention"
 import type { EntryDoc } from "../db"
 import { parseFeedContent, type ParsedItem } from "../rss/parser"
+import { parseFeedTtl } from "../workers/fetch-schedule"
 import { getFeedContent } from "../rss/fetch-cache"
 import { cacheEntryImages, cacheSingleImage, FEED_ICON_CACHE_VERSION, type EntryImageOptions } from "../rss/entry-images"
 import { selectNewestItems } from "../workers/entry-selection"
@@ -79,6 +80,13 @@ export interface FetchOwnerFeedResult {
   trimmed: number
   /** 本次是否真的发了网络请求（false = 命中缓存） */
   networkFetch: boolean
+  /**
+   * 这次响应里源站声明的节奏（毫秒）：HTTP 头（`Cache-Control: max-age` / `Expires`）
+   * 与 RSS `<ttl>` 取最大。没有声明、或命中缓存时为 undefined。
+   *
+   * 由调用方（抓取 worker）折成 `nextCheckAt` —— 本模块只做数据面，不碰调度状态。
+   */
+  serverPacingMs?: number
   elapsedMs: number
 }
 
@@ -261,6 +269,12 @@ export async function fetchOwnerFeed(input: FetchOwnerFeedInput): Promise<FetchO
   // ④ 裁剪到最新 N 条（只裁这一个源；`_purge` 不留墓碑）
   const trimmed = await trimOwnerFeedToLatestN(store.dbName, feedId, retention)
 
+  // 源站节奏 = HTTP 头声明 与 RSS <ttl> 取最大（对齐 Miniflux 的 max(ttl, maxAge, expires)）。
+  // <ttl> 只出现在正文里，所以必须在这里合并 —— 解析结果已经拿到了。
+  const ttlMs = parseFeedTtl(parsed.ttl)
+  const paced = Math.max(fetched.serverPacingMs ?? 0, ttlMs ?? 0)
+  const serverPacingMs = paced > 0 ? paced : undefined
+
   const notModified = newEntries.length === 0 && !iconCached && !displayChanged
   return {
     owner,
@@ -269,6 +283,7 @@ export async function fetchOwnerFeed(input: FetchOwnerFeedInput): Promise<FetchO
     newEntries: newEntries.length,
     trimmed,
     networkFetch: !fetched.fromCache,
+    ...(serverPacingMs !== undefined ? { serverPacingMs } : {}),
     elapsedMs: Date.now() - startedAt,
   }
 }

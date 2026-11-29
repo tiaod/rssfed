@@ -326,6 +326,36 @@
 - **⚠️ 这不是并行化**：它只防止重叠，不会让一轮变快。owner 数继续涨时，
   串行枚举本身仍是天花板，那时才需要改成分批并发。
 
+### 被源站限流后仍按自己的节奏敲门（`Retry-After` / `<ttl>` 被忽略）
+
+- **现象**：某个源进了 429，它的 `lastErrorAt` 每 15 分钟更新一次、`errorStreak` 一路上涨，
+  最后停在 6 小时退避 —— 但源站其实已经明确给了"什么时候再来"。
+- **原因**：`requestOnce` 面对非 200 是 `reject(new Error("HTTP 429"))`，头信息在那一句
+  就丢了。而错误对象是抓取层到 worker 之间**唯一**的载体（`fetch-cache` 把 `error`
+  原样透传），于是 worker 只剩 `errorStreak` 可算。同理，成功响应里的
+  `Cache-Control: max-age` / `Expires` / RSS `<ttl>` 也一个都没读。
+- **为什么这不是小事**：对已经被限流的源继续按 15 分钟敲门是二次伤害，也更容易被永久封。
+  对照 Miniflux：`IsRateLimited()` + `ParseRetryDelay()` 会读 `Retry-After` 并写进
+  `next_check_at`；成功响应则取 `max(feedTTL, cacheControlMaxAge, expires)` 作为下次间隔。
+- **解法**：
+  - `HttpStatusError` 带上 `status` 与响应头，429/503 的 `Retry-After` 一路传到 worker；
+  - `parseRetryAfter` 同时支持 delta-seconds 与 HTTP-date，**非法值返回 null 而不是 0**
+    （若当成 0，一个写坏头的限流响应就等于没有任何退避）；
+  - `parseServerPacing` 取 `Retry-After` / `max-age` / `Expires` 的 max，
+    但**不**把 `no-cache` / `no-store` 当成 max-age（它们与轮询频率无关）；
+  - `parseFeedTtl` 处理 RSS `<ttl>`（只有 RSS 有，Atom 没有）；
+  - 结果都折成 `_local/schedule` 的 `nextCheckAt`（绝对时刻 ISO 串）。
+- **优先级**：`nextCheckAt` 在 `isFeedDue` 里**排在所有判定之前**，包括
+  `lastFetchedAt` 判空 —— 首次抓取也可能撞上限流。且它**不给 tick 容差**：
+  普通间隔有 `baseIntervalMs` 的容差（避免 15m 档塌成 30m），但"早一个 tick"
+  正是源站明确拒绝的那件事，差一毫秒都不行。
+- **成功时显式置 null**：源站恢复后要清掉旧时间窗，否则一个已经正常的源会被
+  上一轮（限流时）写下的窗口一直压着。
+- **上限 24h**：源站可以写 `Retry-After: 31536000`（一年），照单全收等于把这个源
+  永久关掉、而且用户在界面上看不出原因。
+- **缓存命中不带节奏**：`CachedFeed.serverPacingMs` 只在真发过请求的那一次有值。
+  缓存命中意味着本来就没发请求、正处在 TTL 窗口里，再按旧声明压一次会让间隔滚雪球。
+
 ### 中文源抓进来全是乱码（`body.toString("utf-8")`）
 
 - **现象**：GBK/GB2312 编码的中文 RSS，标题和正文入库后是一串 `���ı���`。

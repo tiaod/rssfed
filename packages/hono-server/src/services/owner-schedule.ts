@@ -45,6 +45,13 @@ export interface SourceScheduleEntry {
   retentionEntries?: number | null
   /** 用户暂停了这条订阅（镜像订阅文档的 paused，供调度快速判断） */
   paused?: boolean
+  /**
+   * 源站声明的"下次最早何时可以抓"（`Retry-After` / `<ttl>` / `Cache-Control` / `Expires`）。
+   *
+   * 存**绝对时刻**的 ISO 串（与相邻字段一致，便于直接写进 CouchDB 文档）。
+   * 抓取成功时显式置 null 清掉 —— 否则一个恢复了的源会被上一轮的时间窗一直压着。
+   */
+  nextCheckAt?: string | null
 }
 
 export interface ScheduleState {
