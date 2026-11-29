@@ -356,6 +356,55 @@
 - **缓存命中不带节奏**：`CachedFeed.serverPacingMs` 只在真发过请求的那一次有值。
   缓存命中意味着本来就没发请求、正处在 TTL 窗口里，再按旧声明压一次会让间隔滚雪球。
 
+### 加 CSP 时两个 Caddy 头互相覆盖，策略静默失效
+
+- **现象**：`deploy/Caddyfile` 里明明写了完整的 Content-Security-Policy，但浏览器
+  DevTools 里只有 `frame-ancestors 'none'` 那一条 —— 脚本/连接等指令**根本没发出去**。
+  更糟的是页面看起来一切正常（因为那一条本来就无害）。
+- **原因**：Caddy 的 `header` 指令对**同一个响应头**是覆盖语义，不是追加。
+  实测：全局 `header { ... }` 里写一条 CSP、再用 `header @matcher` 写另一条，
+  带 matcher 的那条会被全局那条盖掉 —— 顺序与具体路径无关，全局块里的值永远最后生效。
+- **为什么难发现**：`caddy validate` 只检查语法，**不会**告诉你两条 header 在打架；
+  而浏览器只会执行最后收到的那一条（多条同名 CSP 头其实会被取交集，但这里压根没发出来）。
+- **解法**：用**互补 matcher** 分发，两个 `header` 各管一段，互不重叠：
+  ```caddyfile
+  @not_pages path /api/* /mcp ... /admin/* /favicon.ico
+  @nuxt_pages not path /api/* /mcp ... /admin/* /favicon.ico
+  header @nuxt_pages  Content-Security-Policy "<完整策略，含 frame-ancestors>"
+  header @not_pages   Content-Security-Policy "frame-ancestors 'none'"
+  ```
+  两份 matcher 必须**严格互补**，否则会出现既不匹配页面、也不匹配接口的路径（谁都拿不到 CSP）。
+  这份后端路径清单与 `@backend` 保持一致 —— 改一处要同步三处。
+- **怎么验证的**：把真实 Caddyfile 跑成容器、反代到真实 Nuxt，逐个路径 `curl -I`
+  看实际下发的是哪一条；再用无头 Chrome 打开页面确认内联脚本仍然执行
+  （`window.__NUXT__` 存在、`class="light"` 被内联脚本加上）。
+  只跑 `caddy validate` 会漏掉这类问题。
+
+### 为什么 CSP 的 script-src 里有 'unsafe-inline'
+
+- **不是偷懒**：Nuxt SSR 的每个页面都输出 **6 个内联可执行脚本**（不是 JSON-LD）：
+  1. `rssfed-site-settings` 的 localStorage 预读（首屏防白闪）
+  2. `__NUXT_DEVTOOLS_TIME_METRIC__`
+  3. nuxt-color-mode 的同步执行（防深浅色闪烁）
+  4. `window.__NUXT__` 的 config 赋值
+  5. / 6. 两个 `application/json` payload
+- **实测**：用无头 Chrome 验证，`script-src 'self'`（不带 unsafe-inline）会让 1~4
+  全部不执行 —— 页面还能渲染，但色彩模式不生效、`__NUXT__` 缺失、首屏白闪回来。
+- **要收掉它只能上 nonce**：nonce 必须在**生成 HTML 的那一刻**注入，而 Caddy 是流式反代、
+  拿不到 Nuxt 的渲染上下文。可行路线是引入 nuxt-security 之类在 Nitro 层改写，
+  那是另一个量级的改动。
+- **所以收益放在其它指令上**：`object-src 'none'`、`base-uri 'self'`、
+  `form-action 'self'`、`frame-ancestors 'none'`、`connect-src 'self'`。
+  其中 `base-uri` 对 XSS 是实打实的加成（防 `<base>` 劫持页面内所有相对地址）。
+- **connect-src 'self' 的前提**：生产 compose 把 `NUXT_PUBLIC_API_BASE_URL` /
+  `NUXT_PUBLIC_AUTH_BASE_URL` 都设成 `${PUBLIC_URL}`（同域）。dev 是 3000/3001 分端口，
+  这条会拦掉登录态查询 —— 但 `deploy/Caddyfile` 只在生产反代里生效，dev 不经 Caddy。
+  实测时在 dev 栈上确实看到 `connect-src 'self'` 拦掉 `localhost:3001/api/auth/get-session`，
+  属预期，不是缺陷。
+- **frame-src 没有枚举那 24 个播放器白名单**：白名单由管理员在后台维护、会变，
+  写死在 Caddyfile 里会与运行时配置漂移。实际拦截已在前端 `resolveIframeSrc`
+  完成（见 `utils/iframePolicy.ts`），所以这里放宽到 `https:`。
+
 ### 中文源抓进来全是乱码（`body.toString("utf-8")`）
 
 - **现象**：GBK/GB2312 编码的中文 RSS，标题和正文入库后是一串 `���ı���`。
