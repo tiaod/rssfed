@@ -390,7 +390,40 @@ export const fetchScheduleOptions: FetchScheduleOptions = {
  * 所以流水总是晚一个 tick 出现 —— 它记的是「上一轮抓取干了什么」，不是「这一轮正在干什么」。
  * 心跳同样在结算时更新，「正在跑」这件事由本轮的 job 自己体现（列表顶部有同步指示器）。
  */
+/**
+ * 上一轮调度还在跑吗。
+ *
+ * ## 为什么必须有这个标志
+ *
+ * `scheduleOwnerFetches()` 的工作量是 **O(owner 数)**：每个 owner 至少两次 CouchDB 往返
+ * （订阅区间查询 + `_local/schedule`），而且是**串行 await** 的（见下面那个 for 循环）。
+ * owner 上千时这一轮本身就可能吃掉数分钟。`setInterval` 不管上一轮有没有跑完 ——
+ * 到点就再进来一个，于是两轮并行跑同一批 owner：重复入队、重复读库，
+ * 而且两轮的 `fetchRounds.begin()` 会互相覆盖对方的令牌，让同步日志的数字彻底对不上。
+ *
+ * 这与 `workers/maintenance.ts` 里两个定时器的做法一致（那里都有 `running` 标志），
+ * 抓取调度反而漏了 —— 而它是三者里最重的一个。
+ *
+ * 语义选择：**跳过**这一轮，不排队等。调度没有"必须补跑"的义务（下一轮会重新判到期），
+ * 而排队会让积压越滚越大。
+ */
+let scheduleRunning = false
+
 export async function scheduleOwnerFetches(): Promise<void> {
+  if (scheduleRunning) {
+    console.warn("[Fetch] 上一轮调度还没结束，跳过本轮（owner 太多或 CouchDB 变慢）")
+    return
+  }
+  scheduleRunning = true
+  try {
+    await runScheduleRound()
+  } finally {
+    scheduleRunning = false
+  }
+}
+
+/** 真正的一轮调度（与防重入外壳分开，便于单测直接驱动且不受标志影响） */
+async function runScheduleRound(): Promise<void> {
   const targets = await collectScheduleTargets()
   const now = Date.now()
   let dueTotal = 0

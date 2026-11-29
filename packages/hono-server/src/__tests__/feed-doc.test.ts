@@ -49,6 +49,34 @@ describe("mergeFeedDocDisplay", () => {
     })
   })
 
+  it("source 图标只放行 http/https（与 siteUrl 同一口径）", () => {
+    // <image><url>javascript:alert(1)</url></image> 会原样进 feed.image，而 feed.image
+    // 会被客户端三处 <UAvatar :src> 消费、并长期留在库里。危害比条目 link 低
+    // （<img src="javascript:"> 不执行脚本），但它是同一类问题的同一个入口，一并置空。
+    const malicious = mergeFeedDocDisplay(null, {
+      title: "t", items: [], image: { url: "javascript:alert(1)" },
+    } as ParsedFeed, "https://feed.example/rss")
+    expect(malicious.image).toBeUndefined()
+
+    const dataUrl = mergeFeedDocDisplay(null, {
+      title: "t", items: [], image: { url: "data:image/svg+xml,<svg/>" },
+    } as ParsedFeed, "https://feed.example/rss")
+    expect(dataUrl.image).toBeUndefined()
+  })
+
+  it("合法图标原样保留，解析不到时沿用旧值", () => {
+    const legit = mergeFeedDocDisplay(null, {
+      title: "t", items: [], image: { url: "https://cdn.example/i.png" },
+    } as ParsedFeed, "https://feed.example/rss")
+    expect(legit.image).toBe("https://cdn.example/i.png")
+
+    // 新解析结果没有 image：旧值要留着（不能被 undefined 抹掉）
+    const kept = mergeFeedDocDisplay({ image: "https://old/i.png" }, {
+      title: "t", items: [],
+    } as ParsedFeed, "https://feed.example/rss")
+    expect(kept.image).toBe("https://old/i.png")
+  })
+
   it("url 跟调用方给的抓取地址走（重定向到不了这里，它由 fetchFeed 内部消化）", () => {
     // `feedUrl` 传的是**注册表里存的那份地址**（worker 直接用 job.data.url），不是重定向目标；
     // 早期写的是 `existing?.url ?? feedUrl` 让旧文档永久胜出，结果管理员改了源地址后

@@ -1,4 +1,4 @@
-import type { ParsedFeed } from "../rss/parser"
+import { safeLink, type ParsedFeed } from "../rss/parser"
 
 /**
  * CouchDB FeedDoc（源元信息文档）的写入规则。
@@ -56,7 +56,17 @@ export function mergeFeedDocDisplay(
     title: parsed.title || existing?.title || feedUrl,
     description: parsed.description ?? existing?.description,
     siteUrl: parsed.link ?? existing?.siteUrl,
-    image: parsed.image?.url ?? existing?.image,
+    // image 与 siteUrl 同一口径：只放行 http/https。
+    //
+    // siteUrl 在上游已经被 safeLink 过滤过（normalizeRss/Atom/Json 都把 feed.link 过了它），
+    // 而 image 走的是 `parsed.image?.url`，那条路径**没过** —— 实测一个
+    // `<image><url>javascript:alert(1)</url></image>` 会原样落进 FeedDoc，再被客户端
+    // 三处 `<UAvatar :src>` 消费（EntrySocialItem / EntryAttribution / EntryList）。
+    //
+    // 危害比条目 link 低（`<img src="javascript:">` 现代浏览器不执行脚本），但这条值会
+    // 同步给每个浏览器并长期留在库里：将来任何一个把 feed.image 当 href 用的新组件都会中招。
+    // 在入口置空比逐处补白名单可靠 —— 与 safeLink 的文件头同一个理由。
+    image: safeLink(parsed.image?.url) ?? existing?.image,
     // url 取订阅文档里那个地址（调用方传进来的就是 **存库的抓取地址**，不是重定向后的地址：
     // 重定向在 fetchFeed 内部消化掉了）。早先写的是 `existing?.url ?? feedUrl`，让旧文档
     // 永久胜出 —— 重定向本来就不会走到这里，结果只有「改源地址」被吞掉：

@@ -307,6 +307,25 @@
 - **教训**：安全模块**写完 ≠ 接上**。凡是「在库内部生效」的防护，都要有一条从**真实
   调用入口**出发的用例，而不是只测库自己的函数。
 
+### 调度重叠：上一轮没跑完，`setInterval` 又进来一轮
+
+- **现象**：同步日志里的数字对不上（来源数/到期数与实际抓取量明显不一致），
+  服务端日志里同一批源在短时间内被重复入队。owner 少时完全看不出来。
+- **原因**：`scheduleOwnerFetches()` 是 O(owner 数) 的，且对每个 owner **串行** await
+  两次 CouchDB 往返（订阅区间查询 + `_local/schedule`）。owner 上千时一轮可能吃掉数分钟，
+  而 `interval` 到点就再进来一个。两轮并行跑同一批 owner 的后果不只是重复入队：
+  两轮的 `fetchRounds.begin()` 会互相覆盖对方的令牌，而令牌对不上的 job 结果会被丢弃
+  （设计如此，见 `workers/fetch-round.ts`），于是流水里的「新增/失败」静默变少。
+- **为什么是这里漏了**：`workers/maintenance.ts` 的两个定时器（休眠判定、自适应保留）
+  都有 `running` 标志，唯独最重的抓取调度没有。
+- **解法**：`scheduleOwnerFetches()` 加 `scheduleRunning` 标志，上一轮没结束就**跳过**这一轮
+  （不排队等，否则积压越滚越大；调度没有「必须补跑」的义务，下一轮会重新判到期）。
+  真正的一轮拆进 `runScheduleRound()`，便于单测直接驱动。
+- **怎么验证的**：用例 `fetch-schedule-guard.test.ts` 把 `collectScheduleTargets` 拖慢后
+  并发调三次，断言真实调用次数为 1（加标志前是 3 —— 已实测）。
+- **⚠️ 这不是并行化**：它只防止重叠，不会让一轮变快。owner 数继续涨时，
+  串行枚举本身仍是天花板，那时才需要改成分批并发。
+
 ### 中文源抓进来全是乱码（`body.toString("utf-8")`）
 
 - **现象**：GBK/GB2312 编码的中文 RSS，标题和正文入库后是一串 `���ı���`。
@@ -334,6 +353,9 @@
   `EntryDetail.vue` 的标题链接、`EntryToolbar` 的「阅读原文」、`useEntryShortcuts` 的
   `window.open` 都直接吃 `entry.url`，**不经过 DOMPurify** —— 净化只作用于 `content`
   那段 HTML，`url` 是独立字段。点中即是登录态，能直接打 `/api/couchdb/proxy/*`。
+- **同类入口：`feed.image`**。`parsed.image?.url` 原样进 FeedDoc（`feed-doc.ts`），再被客户端
+  三处 `<UAvatar :src>` 消费。危害比 link 低（`<img src="javascript:">` 现代浏览器不执行脚本），
+  但它是同一个根因、同一个入口，也已经一并过 `safeLink`。
 - **解法**：服务端 `safeLink()` 统一只放行 http/https（Atom 在 `findAtomLink` 出口过滤，
   因为调用点用的是 `findAtomLink(a) ?? findAtomLink(b)` 回退写法，只在调用点包容易写错）。
   在服务端置空比在每个渲染点补白名单可靠：新增渲染点不会重新引入问题。
