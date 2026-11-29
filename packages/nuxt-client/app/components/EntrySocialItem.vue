@@ -247,8 +247,12 @@ const { shareBusy, share } = useEntryShare(() => props.entry)
               @click="toggleStar"
             />
 
-            <!-- 原文：真链接（新窗口），不经过详情弹窗 —— 想直接看原文时不必先打开一层 -->
+            <!-- 原文：真链接（新窗口），不经过详情弹窗 —— 想直接看原文时不必先打开一层。
+                 url 可能为空：没有 <link> 的条目，或服务端判定 link 协议非法（javascript: 等）
+                 时会被置空（见 hono-server 的 rss/parser.ts safeLink）。:to="" 会被解析成
+                 当前页，点一下等于把正在看的列表重新加载 —— 与 EntryToolbar 同一口径，不渲染。 -->
             <UButton
+              v-if="entry.url"
               :to="entry.url"
               target="_blank"
               rel="noopener noreferrer"

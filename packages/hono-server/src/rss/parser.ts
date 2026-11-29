@@ -161,7 +161,7 @@ export function parseFeedContent(content: string): ParsedFeed {
 function normalizeRss(feed: any): ParsedFeed {
   return {
     title: feed.title ?? "",
-    link: feed.link,
+    link: safeLink(feed.link),
     description: feed.description,
     image: feed.image ? { url: feed.image.url } : undefined,
     items: (feed.items ?? []).map(normalizeRssItem),
@@ -172,7 +172,7 @@ function normalizeRssItem(item: any): ParsedItem {
   const content = item.content?.encoded ?? item.description ?? ""
   return {
     title: item.title,
-    link: item.link,
+    link: safeLink(item.link),
     guid: typeof item.guid === "string" ? item.guid : item.guid?.value,
     content,
     contentSnippet: stripHtml(content),
@@ -241,13 +241,50 @@ function normalizeJson(feed: any): ParsedFeed {
   }
 }
 
-/** 从 Atom links 数组中按 rel 查找 href */
+/**
+ * 从 Atom links 数组中按 rel 查找 href。
+ *
+ * 出口统一过 `safeLink`：`normalizeAtom` / `normalizeAtomEntry` 用的是
+ * `findAtomLink(a) ?? findAtomLink(b)` 的回退写法，如果只在调用点包 safeLink，
+ * 就会变成 `safeLink(x) ?? safeLink(y)` —— 看着等价，实际把「第一个候选不存在」
+ * 和「第一个候选非法」混为一谈时容易改错。在出口过滤只做一次，语义稳定。
+ */
 function findAtomLink(links: any[] | undefined, rel?: string): string | undefined {
   if (!links?.length) return undefined
   const link = rel
     ? links.find((l) => l.rel === rel)
     : links[0]
-  return link?.href
+  return safeLink(link?.href)
+}
+
+/**
+ * 只放行 http/https 的链接，其余（`javascript:` / `data:` / `vbscript:` / 相对地址…）返回 undefined。
+ *
+ * ## 为什么必须在**服务端**做
+ *
+ * 条目 `link` 会被客户端直接当 `href` 用（`EntryDetail.vue` 的标题链接、`EntryToolbar` 的
+ * "阅读原文"、`useEntryShortcuts` 的 `window.open`），**不经过 DOMPurify** ——
+ * 净化只作用于 `content` 那段 HTML，`url` 是独立字段。实测一个
+ * `<link>javascript:alert(document.domain)</link>` 会原样落库，于是恶意源可以把它做成
+ * 一个同源上下文里的一次点击（点中即是登录态，能直接打 `/api/couchdb/proxy/*`）。
+ *
+ * 客户端侧本来就有正确的口径（`ListEndHint.vue` 对 siteUrl、`iframePolicy.ts` 对 iframe
+ * 都做 http/https 白名单），只是 entry.url 这条路径漏了。在服务端统一置空比在每一个
+ * 渲染点补白名单更可靠：新增渲染点不会重新引入这个问题。
+ *
+ * 相对地址也一并丢：条目 link 相对源站时没有可靠基准（feed 的 link 不等于条目页），
+ * 解析错了会把用户带到不相干的页面；留空则前端退化成纯文本标题，不会误导。
+ */
+export function safeLink(url: string | undefined | null): string | undefined {
+  if (typeof url !== "string") return undefined
+  const trimmed = url.trim()
+  if (!trimmed) return undefined
+  try {
+    const { protocol } = new URL(trimmed)
+    return protocol === "http:" || protocol === "https:" ? trimmed : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** 将日期值统一转为 ISO 字符串 */

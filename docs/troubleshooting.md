@@ -326,6 +326,20 @@
   编码名不认识时退 UTF-8，不让抓取失败。用例见 `src/__tests__/feed-decode.test.ts`。
 - **注**：XML 声明必须是纯 ASCII（XML 1.0 §4.3.3），所以扫声明时按 `latin1` 读字节是安全的。
 
+### 条目链接是 `javascript:` 时能成为同源 XSS 的一次点击
+
+- **现象**：没有报错。恶意源的 `<link>javascript:alert(document.domain)</link>`
+  原样落库，客户端把它当 `<a href>` 用。
+- **原因**：条目 `link` 在 `parser.ts` 里是 `link: item.link` 原样透传。客户端
+  `EntryDetail.vue` 的标题链接、`EntryToolbar` 的「阅读原文」、`useEntryShortcuts` 的
+  `window.open` 都直接吃 `entry.url`，**不经过 DOMPurify** —— 净化只作用于 `content`
+  那段 HTML，`url` 是独立字段。点中即是登录态，能直接打 `/api/couchdb/proxy/*`。
+- **解法**：服务端 `safeLink()` 统一只放行 http/https（Atom 在 `findAtomLink` 出口过滤，
+  因为调用点用的是 `findAtomLink(a) ?? findAtomLink(b)` 回退写法，只在调用点包容易写错）。
+  在服务端置空比在每个渲染点补白名单可靠：新增渲染点不会重新引入问题。
+  客户端 `EntrySocialItem.vue` 补了 `v-if="entry.url"`（`:to=""` 会被解析成当前页，
+  点一下等于重新加载列表 —— 与 `EntryToolbar` 同一口径）。
+
 ### 删除订阅源后，用户那边「列表里还在、点进去空白」（**该场景已不存在**）
 
 旧模型里一个 feed 的内容散在五处（注册表、水位表、`bot_feeds`、各用户库、共享源库），

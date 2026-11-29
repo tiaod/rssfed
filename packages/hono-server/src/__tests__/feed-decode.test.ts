@@ -3,10 +3,15 @@ import {
   charsetFromContentType,
   charsetFromXmlDeclaration,
   decodeFeedBody,
+  safeLink,
 } from "../rss/parser"
 
 /**
- * 订阅源正文的**编码识别与解码**。
+ * 订阅源正文的**编码识别与解码**，以及条目链接的**协议过滤**。
+ *
+ * 后半部分（safeLink 相关用例）对应的故障是：条目 link 原样透传，客户端直接当
+ * href 用且不经过 DOMPurify（净化只作用于 content 那段 HTML），于是 javascript:
+ * 能进到同源上下文。
  *
  * `body.toString("utf-8")` 无视 `Content-Type` 与 XML 声明的编码，GBK/GB2312 的中文源
  * 整篇解成乱码，而且**入库后不可逆**（`content` 已经是坏的了）。
@@ -93,5 +98,58 @@ describe("decodeFeedBody", () => {
   it("非法字节不抛错（TextDecoder 非 fatal）", () => {
     const broken = Buffer.concat([Buffer.from("<rss><title>"), Buffer.from([0xff, 0xfe]), Buffer.from("</title></rss>")])
     expect(() => decodeFeedBody(broken, "text/xml; charset=gbk")).not.toThrow()
+  })
+})
+
+describe("safeLink", () => {
+  it("放行 http/https", () => {
+    expect(safeLink("https://example.com/post")).toBe("https://example.com/post")
+    expect(safeLink("http://example.com/post")).toBe("http://example.com/post")
+    expect(safeLink("  https://example.com/post  ")).toBe("https://example.com/post")
+  })
+
+  it("拒绝 javascript: / data: / vbscript: / file:", () => {
+    // 这是本条防线存在的原因：条目 link 直接进 <a href>，不经 DOMPurify
+    expect(safeLink("javascript:alert(document.domain)")).toBeUndefined()
+    expect(safeLink("JavaScript:alert(1)")).toBeUndefined()
+    expect(safeLink("data:text/html;base64,PHNjcmlwdD4=")).toBeUndefined()
+    expect(safeLink("vbscript:msgbox(1)")).toBeUndefined()
+    expect(safeLink("file:///etc/passwd")).toBeUndefined()
+  })
+
+  it("空值/相对地址/无法解析的串都返回 undefined（前端退化成纯文本）", () => {
+    expect(safeLink(undefined)).toBeUndefined()
+    expect(safeLink(null)).toBeUndefined()
+    expect(safeLink("")).toBeUndefined()
+    expect(safeLink("   ")).toBeUndefined()
+    expect(safeLink("/relative/path")).toBeUndefined()
+    expect(safeLink("not a url")).toBeUndefined()
+  })
+})
+
+describe("解析结果里的 link 已经被过滤", () => {
+  it("恶意 link 不会落进 ParsedItem.link", async () => {
+    const { parseFeedContent } = await import("../rss/parser")
+    const xml = '<?xml version="1.0"?><rss version="2.0"><channel><title>t</title>'
+      + "<item><title>x</title><link>javascript:alert(1)</link><guid>g1</guid>"
+      + "<description>d</description></item></channel></rss>"
+    const feed = parseFeedContent(xml)
+    expect(feed.items[0]?.link).toBeUndefined()
+  })
+
+  it("正常 link 原样保留", async () => {
+    const { parseFeedContent } = await import("../rss/parser")
+    const xml = '<?xml version="1.0"?><rss version="2.0"><channel><title>t</title>'
+      + "<item><title>x</title><link>https://example.com/a</link><guid>g1</guid>"
+      + "<description>d</description></item></channel></rss>"
+    expect(parseFeedContent(xml).items[0]?.link).toBe("https://example.com/a")
+  })
+
+  it("Atom 的 alternate 链接同样被过滤", async () => {
+    const { parseFeedContent } = await import("../rss/parser")
+    const xml = '<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>t</title>'
+      + '<entry><title>x</title><id>i1</id><link rel="alternate" href="javascript:alert(1)"/>'
+      + "<summary>s</summary></entry></feed>"
+    expect(parseFeedContent(xml).items[0]?.link).toBeUndefined()
   })
 })
