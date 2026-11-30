@@ -562,6 +562,25 @@
   起 Caddy 容器反代真实 Nuxt，逐路径 `curl -I` 看拿到的是哪一条 CSP，
   并确认 `/api/health` 返回 Hono 的 JSON、`/welcome` 含 `__NUXT_DATA__`。
 
+### `pnpm lint` 一直存在却没人执行，债务静默累积
+
+- **现象**：本地跑 `pnpm lint` 报错，报的还是**早就合并的**文件 —— 实测有 4 处
+  `@stylistic/arrow-parens` 错误跟着某个 PR 进了 master 并存活了很久。
+- **原因**：CI 只跑 `typecheck` + `test`。`AGENTS.md` 里那句「别指望 lint 挡住问题」
+  说的是实情，但根因不是工具不行，而是**没人执行**。
+- **另一个更隐蔽的缺口**：根 `pnpm lint` 是 `pnpm -r run lint`，而只有 `nuxt-client`
+  定义了 lint 脚本。**`hono-server` 会被静默跳过**（输出是 `Scope: 2 of 3`），
+  后端的质量门禁实际上只有 `typecheck`。这不是 bug，但要知道覆盖范围 ——
+  否则会以为"CI 有 lint，所以都覆盖了"。
+- **解法**：`lint` 进两个 workflow：
+  1. `ci.yml` —— 快速反馈；
+  2. **`build-images.yml`** —— 这条才是关键的。两个 workflow 由同一次 push **并行**
+     触发、彼此没有依赖（见 build-images.yml 里 test job 的注释），只加在 ci.yml
+     的话 lint 挂了镜像照样会被推上 ghcr，等于把红灯代码送上生产。
+- **验证**：`eslint` 在有错时退出码 1、干净时 0，所以 `run: pnpm run lint` 会真的挡住
+  （用一条故意违规的临时文件实测过）。workflow 的 YAML 用 `yaml.safe_load` 解析并断言
+  `Lint` 步骤在 `Test` 之前 —— 光看 diff 容易漏掉步骤顺序问题。
+
 ### 中文源抓进来全是乱码（`body.toString("utf-8")`）
 
 - **现象**：GBK/GB2312 编码的中文 RSS，标题和正文入库后是一串 `���ı���`。

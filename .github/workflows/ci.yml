@@ -30,8 +30,19 @@ jobs:
       - name: Typecheck
         run: pnpm run typecheck
 
+      # 为什么要加 lint：它一直存在但没人执行，于是债务会静默累积 ——
+      # 实测有一个已合并的测试文件带着 4 个 lint 错误活到了很久之后
+      # （CI 只跑 typecheck + test，而 AGENTS.md 也写明「别指望 lint 挡住问题」）。
+      #
+      # 注意覆盖范围不完整：根 `pnpm lint` 是 `pnpm -r run lint`，而只有
+      # nuxt-client 定义了 lint 脚本，hono-server 会被**静默跳过**（Scope: 2 of 3）；
+      # 后端的质量门禁实际上只有 typecheck。若以后要给 server 加 lint，
+      # 在这里补脚本即可，不需要改本 workflow。
+      - name: Lint
+        run: pnpm run lint
+
       - name: Test
         run: pnpm run test
 
-  # 镜像构建与推送见 deploy.yml：那里会把 server / web / migrate 推到 ghcr，
+  # 镜像构建与推送见 build-images.yml：那里有独立的 test 门禁（含 lint），
   # 构建失败同样会挡住流水线，因此这里不再重复做「可构建性」验证。

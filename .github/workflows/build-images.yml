@@ -69,6 +69,12 @@ jobs:
       - name: Typecheck
         run: pnpm run typecheck
 
+      # lint 必须在这道门禁里，而不是只在 ci.yml：ci.yml 与本 workflow 由同一次 push
+      # **并行**触发，两者没有依赖关系 —— 只在 ci.yml 加 lint，lint 挂了镜像照样会被
+      # 推上 ghcr，而这正是上面注释里说的「把红灯代码直接送上生产」。
+      - name: Lint
+        run: pnpm run lint
+
       - name: Test
         run: pnpm run test
 
