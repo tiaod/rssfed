@@ -63,8 +63,8 @@ async function feedSubscriptions() {
   const db = await pouch.getUserDb()
   const res = await db.allDocs({ include_docs: true, startkey: 'subscription:', endkey: 'subscription:\uffff' })
   return res.rows
-    .map((r) => r.doc as unknown as Record<string, unknown>)
-    .filter((d) => d?.type === 'subscription' && d.kind !== 'bot')
+    .map(r => r.doc as unknown as Record<string, unknown>)
+    .filter(d => d?.type === 'subscription' && d.kind !== 'bot')
 }
 
 beforeAll(async () => {
@@ -82,7 +82,7 @@ beforeEach(async () => {
   const db = await pouch.getUserDb()
   const res = await db.allDocs({ startkey: 'subscription:', endkey: 'subscription:\uffff' })
   if (res.rows.length) {
-    await db.bulkDocs(res.rows.map((r) => ({ _id: r.id, _rev: r.value.rev, _deleted: true })))
+    await db.bulkDocs(res.rows.map(r => ({ _id: r.id, _rev: r.value.rev, _deleted: true })))
   }
 })
 
@@ -118,7 +118,7 @@ describe('addSubscription 按 url 去重', () => {
 
     const subs = await feedSubscriptions()
     expect(subs).toHaveLength(2)
-    expect(subs.map((s) => s.feedId).sort()).toEqual(['id00000000000005', 'id00000000000006'])
+    expect(subs.map(s => s.feedId).sort()).toEqual(['id00000000000005', 'id00000000000006'])
   })
 
   it('bot 订阅有 url 也不参与 RSS 源的去重', async () => {
