@@ -2434,7 +2434,13 @@ export function usePouchDb() {
     try {
       const res = await db.query(view, opts)
       return res.rows.map(rowToEntry)
-    } catch {
+    } catch (e: unknown) {
+      // 仍然返回空（调用方按「这次没查到」处理，不能让一次抖动白屏）。
+      // 但**必须留下痕迹**：本地视图是列表唯一的取数通道，它一挂，空列表与
+      // 「真的没有条目」在界面上完全一样。之前这里是个静默 `catch { return [] }`，
+      // CSP 挡掉 map 函数的 eval（见 nuxt.config.ts 的 'unsafe-eval' 说明）时
+      // 表现就是「本地几千条、列表空态」，查了很久才定位到。
+      console.warn(`[PouchDB] 本地视图查询失败（${view}）：${errorMessage(e)}`)
       return []
     }
   }

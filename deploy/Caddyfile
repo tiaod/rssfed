@@ -139,7 +139,10 @@
 	import backend_routes
 
 	# 页面：兜底策略（不含 nonce，见下面「与 nuxt-security 的关系」）
-	header @nuxt_pages Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self'; frame-src https:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+	# 带 'unsafe-eval'：PouchDB 的本地 map view 要 new Function 编译 map 函数，
+	# 否则离线列表全空（详见 nuxt.config.ts 里 script-src 的说明）。两条策略取交集，
+	# 这一条缺了它，Nuxt 那条加了也照样被拦。
+	header @nuxt_pages Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self'; frame-src https:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 
 	# ── 与 nuxt-security 的关系（两处都留着，是纵深而非重复）──────────────
 	# Nuxt 那一侧（nuxt.config.ts 的 security.headers）也会下发一条**带 nonce** 的 CSP。

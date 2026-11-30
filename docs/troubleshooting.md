@@ -877,6 +877,17 @@ JS
 - **数据不在 Service Worker 里**：条目、订阅、已读/收藏都在浏览器 PouchDB（IndexedDB）。新设备/新浏览器首次必须联网同步一次，之后才有离线内容；SW 只负责让页面能打开。
 - 清过浏览器站点数据、或换过浏览器配置，都会丢掉本地库，需要重新联网同步。
 
+### 时间线/单源页列表空着，但同步计数在涨、右栏显示本地有几千条
+
+- **现象**：时间线（以及单源 / 分组 / 「只看未读」）显示「暂无条目，先订阅一些 RSS 源吧」，而同一页面上「已同步 N 条」在涨、右栏「本站缓存」几百 MB；订阅列表正常、文章详情也能打开。**加 CSP 之后才出现**。
+- **原因**：本地条目列表**只**走 PouchDB 的 map view（见 [utils/localViews.ts](../packages/nuxt-client/app/utils/localViews.ts)），而 map 函数在设计文档里存的是**字符串**，复制到浏览器后要用 `new Function` 现场编译（pouchdb 的 `scopeEval`）。CSP 的 `script-src` 里没有 `'unsafe-eval'` 时这一步抛 `EvalError`，`queryViewFrom` 的 catch 把它吞成空数组 —— 于是「库里几千条」和「列表空态」在界面上完全一样。
+- **定位**：看 IndexedDB。主库 `_pouch_rssfed-timeline-*` 有文档，但 `-mrview-*` 索引库里 `document-store` 是 **0 行**，即索引从来没建成功过。这个对比是决定性的（同步正常也会建 mrview 库，但行数会是条目数量级）。
+- **注意两处 CSP 都要改**：浏览器对多个 `Content-Security-Policy` 头取**交集**，Nuxt（`nuxt.config.ts` 的 `security.headers.contentSecurityPolicy`）与 Caddy（`deploy/Caddyfile` 的 `@nuxt_pages`）各发一条，只改一处等于没改。改完 `script-src` 里要能看到 `'unsafe-eval'`：
+  ```bash
+  curl -sI http://localhost:3000/ | grep -i content-security-policy
+  ```
+- **防复发**：[cspEval.test.ts](../packages/nuxt-client/app/__tests__/utils/cspEval.test.ts) 对两处配置都做字面量断言，删掉 `'unsafe-eval'` 会直接让 CI 红。
+
 ### 同步弹层里「本站缓存」比「云端库」大很多（有时接近一倍）
 
 - **现象**：侧边栏同步弹层显示「云端库 379.8 MB · 3861 条 / 本站缓存 647.3 MB」，看起来像本地存了两份。

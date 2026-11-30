@@ -237,7 +237,18 @@ export default defineNuxtConfig({
         // Nuxt 的 entry.async.js 正是由带 nonce 的 <script type=module> 加载的，
         // 所以它能工作；但 PouchDB / better-auth 有些动态注入路径，先不开，
         // 等验证过再考虑收紧。
-        'script-src': ['\'self\'', '\'nonce-{{nonce}}\''],
+        //
+        // ⚠️ 'unsafe-eval' **不能删**：PouchDB 的 map view 把 map 函数以**字符串**存在
+        // 设计文档里，复制到本地后必须 `new Function` 现场编译（pouchdb 的 scopeEval，
+        // 见 node_modules 里 pouchdb-browser 的 evalFunctionWithEval）。没有这一项时
+        // 浏览器抛 EvalError，而本地视图是时间线/单源/分组/未读扫描**唯一**的取数通道 ——
+        // 表现是「本地库有几千条、列表却是空态」（这个组合骗过了很久：同步计数在涨、
+        // 右栏库体积正常，只有列表空）。nonce 管不到这种编译，只能显式放行 eval。
+        //
+        // 风险取舍：eval 的 XSS 价值前提是「攻击者已经能在页面里跑脚本」，而本页面
+        // 唯一的不可信输入是订阅源正文，它经 useSafeHtml 清洗后进 sandbox iframe / v-html，
+        // 拿不到执行上下文。所以这里放行 eval 换来的是离线阅读能力，代价可接受。
+        'script-src': ['\'self\'', '\'nonce-{{nonce}}\'', '\'unsafe-eval\''],
         // 内联 style 属性（图片占位、iframe 尺寸）与 Nuxt UI 注入的样式需要它。
         // nonce 管不到 `style=""` 这类**属性**，所以这里确实需要 unsafe-inline。
         'style-src': ['\'self\'', '\'unsafe-inline\''],
