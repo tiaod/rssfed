@@ -13,6 +13,7 @@ import { collectScheduleTargets } from "../services/owner-platform"
 import { listBotSubscribers, syncBotEntriesToUser } from "../services/bot-subscription-sync"
 import { recordFetchRound } from "../services/timeline-events"
 import { createFetchRoundBook, roundKey } from "./fetch-round"
+import { mapWithConcurrency } from "../utils/concurrency"
 
 /**
  * 抓取队列 —— 一个 job = **(owner, 源)** 的一次抓取。
@@ -49,6 +50,15 @@ const fetchRounds = createFetchRoundBook()
  * 默认 4，可用 FETCH_CONCURRENCY 调整。
  */
 const FETCH_CONCURRENCY = envInt("FETCH_CONCURRENCY", 4)
+
+/**
+ * 调度阶段同时枚举多少个 owner。
+ *
+ * 每个 owner 要两次 CouchDB 往返，而这一层是 O(owner 数) 的串行瓶颈 —— owner 上千时
+ * 一轮调度本身就要几分钟。并发 4 与 FETCH_CONCURRENCY 同量级：能显著缩短这一轮，
+ * 又不会把同机的 CouchDB 打满（生产机 2G，CouchDB 与 server 共用）。
+ */
+const SCHEDULE_OWNER_CONCURRENCY = envInt("SCHEDULE_OWNER_CONCURRENCY", 4, { min: 1 })
 
 export type FetchOwnerJob =
   | { kind: "user", id: string }
@@ -468,7 +478,22 @@ async function runScheduleRound(): Promise<void> {
   let dueTotal = 0
   let sourceTotal = 0
 
-  for (const target of targets) {
+  // 并发枚举 owner，而不是串行 for。
+  //
+  // 原来这里是 `for (const target of targets)`，每个 owner 串行 await 两次 CouchDB
+  // 往返（订阅区间查询 + `_local/schedule`）。owner 上千时这一轮本身就要跑好几分钟，
+  // 而 tick 间隔是 15 分钟 —— 天花板不在抓取、在调度。
+  //
+  // 并发度取 4（与 FETCH_CONCURRENCY 同量级）而不是一把梭：这是「读状态 + 入队」
+  // 的轻活，但每个 owner 都是一次 CouchDB 查询，太高会把 CouchDB 打满
+  // （生产机 2G，CouchDB 与 server 同机）。
+  //
+  // 语义上要保住的两点：
+  //   1. 每个 owner 内部仍然是「先结算上一轮、再判休眠」（见下面的注释）——
+  //      这部分在单个任务里串行执行，并发只发生在 owner 之间；
+  //   2. 计数用闭包累加，tasks 之间不共享游标（mapWithConcurrency 已保证每个
+  //      item 只被处理一次）。
+  await mapWithConcurrency(targets, SCHEDULE_OWNER_CONCURRENCY, async (target) => {
     // 先结算上一轮，再判休眠：休眠用户的未结算轮次也不能永远挂在记账簿里。
     // 记账只针对用户 —— 流水表按 userId 归属，Bot 没有对应的用户行（Bot 抓取失败只进服务端日志）。
     const bookKey = target.owner.kind === "user" ? roundKey("user", target.owner.id) : null
@@ -477,7 +502,7 @@ async function runScheduleRound(): Promise<void> {
       void recordFetchRound({ userId: target.owner.id, round: settled.round, ms: settled.ms })
     }
 
-    if (target.paused) continue
+    if (target.paused) return
 
     const collected = await collectOwnerSources(target.owner).catch((err) => {
       console.warn(`[Fetch] 读取 ${target.owner.kind}=${target.owner.id} 的订阅失败：${(err as Error)?.message ?? err}`)
@@ -486,7 +511,7 @@ async function runScheduleRound(): Promise<void> {
     const { sources, dirty } = collected
     sourceTotal += sources.length
     // 全是脏订阅时也要开一轮：否则「订阅在、时间线不动」永远不会出现在同步日志里
-    if (sources.length === 0 && dirty.length === 0) continue
+    if (sources.length === 0 && dirty.length === 0) return
 
     const schedule = await readSchedule(target.dbName).catch(() => null)
     const due = sources.filter((source) => {
@@ -513,7 +538,7 @@ async function runScheduleRound(): Promise<void> {
     const roundToken = bookKey
       ? fetchRounds.begin(bookKey, { sources: sources.length, due: due.length, dirty: dirty.length, now })
       : undefined
-    if (due.length === 0) continue
+    if (due.length === 0) return
     dueTotal += due.length
 
     for (const source of due) {
@@ -529,7 +554,7 @@ async function runScheduleRound(): Promise<void> {
         delay: feedJitterMs(fetchJobId(target.owner, source.feedId), FETCH_JITTER_SPAN_MS),
       })
     }
-  }
+  })
 
   // 每 15 分钟一行，方便在日志里对照「本轮为什么少了这么多源」
   console.log(`[Fetch] 调度: ${dueTotal}/${sourceTotal} 个源到期（${targets.length} 个 owner）`)

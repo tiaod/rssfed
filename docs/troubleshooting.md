@@ -482,6 +482,31 @@
 - **边界**：`countRevisedEntries` 每批 500 份文档进内存，在 2G 的机器上可接受；
   要调大 `EXISTENCE_CHECK_CHUNK` 需先评估峰值内存。
 
+### 调度成为瓶颈：owner 数增长时一轮跑不完
+
+- **现象**：owner（用户 + Bot）数量上去之后，`[Fetch] 调度:` 那行日志的出现时刻开始
+  漂移、间隔超过 `FETCH_INTERVAL`，有时和前一轮的时间戳几乎重叠。抓取本身正常。
+- **原因**：`runScheduleRound` 对每个 owner 要有**两次串行 CouchDB 往返**
+  （订阅区间查询 + `_local/schedule`），原来是单个 `for` 循环串行 await。
+  owner 上千时一轮本身就要几分钟 —— **天花板不在抓取、在调度**。
+  这也是这套「每 owner 一个库」模型相对 Miniflux 的固有劣势：那边一句
+  `SELECT ... WHERE next_check_at <= now() LIMIT BATCH_SIZE` 就绕过了，
+  而这里注定要逐个库去问（没有订阅关系的投影表，见 ARCHITECTURE.md 的取舍）。
+- **解法**：按 owner 并发枚举，`SCHEDULE_OWNER_CONCURRENCY`（默认 4）。
+  并发度与 `FETCH_CONCURRENCY` 同量级而不是一把梭：每个 owner 都是一次 CouchDB
+  查询，太高会把同机的 CouchDB 打满（生产机 2G，CouchDB 与 server 共用）。
+- **保住的两个语义**（改这里时不要弄丢）：
+  1. **每个 owner 内部**仍然是「先结算上一轮记账、再判休眠」，且该 owner 的源
+     仍然逐个入队 —— 并发只发生在 owner **之间**；
+  2. 计数（`dueTotal` / `sourceTotal`）用闭包累加。并发改造最经典的 bug 是共享游标
+     导致漏项，用例 `schedule-concurrency.test.ts` 专门钉了「每个 owner 都被处理一次」。
+- **怎么验证并发真的发生了**：不测「并发度 == 4」（实现细节），而是观察各 owner 的
+  **处理区间是否重叠** —— 并发会重叠，串行严格不重叠。这比绑定具体实现稳，
+  而 `for` 循环一定会失败（把并发度改成 1 实测会让用例失败）。
+- **与防重入的关系**：两者是不同问题。防重入挡的是「两轮叠加」，并发枚举让**一轮**
+  变快。即使并发之后一轮仍然超时，防重入会跳过下一轮并打 warn（见「调度重叠」一节）——
+  所以这两条要一起留着。
+
 ### 中文源抓进来全是乱码（`body.toString("utf-8")`）
 
 - **现象**：GBK/GB2312 编码的中文 RSS，标题和正文入库后是一串 `���ı���`。
