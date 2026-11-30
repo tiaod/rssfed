@@ -8,6 +8,7 @@ import {
 } from "../couchdb/retention"
 import type { EntryDoc } from "../db"
 import { parseFeedContent, type ParsedItem } from "../rss/parser"
+import { envInt } from "../env"
 import { parseFeedTtl } from "../workers/fetch-schedule"
 import { getFeedContent } from "../rss/fetch-cache"
 import { cacheEntryImages, cacheSingleImage, FEED_ICON_CACHE_VERSION, type EntryImageOptions } from "../rss/entry-images"
@@ -79,10 +80,10 @@ export interface FetchOwnerFeedResult {
   /** 本次裁掉的条目数 */
   trimmed: number
   /**
-   * 本次发现「已存在条目在源站被修订了」的条数（**只检测、不写回**）。
+   * 本次**写回**的「源站已修订」条目数。
    *
-   * 用途是给出「该不该实现条目更新」的证据，而不是功能本身。
-   * 行为见下面的 revisionSkipped 说明。
+   * 判定与写回规则见 applyRevisions：只处理发布时间在
+   * `ENTRY_REVISION_WINDOW_HOURS`（默认 24h）内的条目，且只更新文本字段。
    */
   revisedEntries: number
   /** 本次是否真的发了网络请求（false = 命中缓存） */
@@ -96,6 +97,17 @@ export interface FetchOwnerFeedResult {
   serverPacingMs?: number
   elapsedMs: number
 }
+
+/**
+ * 只对「发布时间在这个窗口内」的条目做内容更新（毫秒）。
+ *
+ * 为什么要有窗口而不是全量比对：老条目的修订价值低（读者多半已经读过），
+ * 而一次重写会让客户端重新收到整份正文，还可能让已读状态与内容版本错位。
+ * 一天是「先发摘要、后补全文」这类修订的实际时间尺度。
+ *
+ * 设 0 关闭内容更新（回到"写一次即定稿"的旧行为）。
+ */
+const REVISION_WINDOW_MS = envInt("ENTRY_REVISION_WINDOW_HOURS", 24, { min: 0 }) * 60 * 60 * 1000
 
 /** 一次 `_all_docs` keys 查询的条数（CouchDB 对 POST body 有上限） */
 const EXISTENCE_CHECK_CHUNK = 500
@@ -130,10 +142,29 @@ interface EntryCandidate {
 async function partitionByExistence(scope: DocumentScope<unknown>, candidates: EntryCandidate[]) {
   const present = new Set<string>()
   const tombstoned = new Set<string>()
+  /** 已存在条目的现有内容（判断"源站是否修订过"用，省掉第二次读取） */
+  const docs = new Map<string, { content?: string, description?: string }>()
   for (let i = 0; i < candidates.length; i += EXISTENCE_CHECK_CHUNK) {
     const chunk = candidates.slice(i, i + EXISTENCE_CHECK_CHUNK)
-    const res = await scope.fetch({ keys: chunk.map((c) => c.entryId) }) as {
-      rows?: Array<{ key?: string, id?: string, error?: string, value?: { rev?: string, deleted?: boolean } }>
+    // include_docs 一次把正文也带回来。
+    //
+    // 为什么要带上正文：判断「源站有没有修订过已存在条目」需要比对内容，而
+    // CouchDB 的 `POST /_all_docs` **不支持 fields 投影**（那是 `_view` 的能力）。
+    // 不在这里带，就只能再发一次同样大小的请求 —— 实测那是白读一整遍。
+    //
+    // 代价：500 份带正文的文档同时进内存。正文通常几 KB，最坏（几十 KB/篇）
+    // 约几十 MB，在 2G 的机器上仍可接受；EXISTENCE_CHECK_CHUNK 若要调大需先评估。
+    const res = await scope.fetch(
+      { keys: chunk.map((c) => c.entryId) },
+      { include_docs: true },
+    ) as {
+      rows?: Array<{
+        key?: string
+        id?: string
+        error?: string
+        value?: { rev?: string, deleted?: boolean }
+        doc?: { content?: string, description?: string }
+      }>
     }
     for (const row of res.rows ?? []) {
       const id = row.key ?? row.id
@@ -144,9 +175,10 @@ async function partitionByExistence(scope: DocumentScope<unknown>, candidates: E
         continue
       }
       present.add(id)
+      if (row.doc) docs.set(id, { content: row.doc.content, description: row.doc.description })
     }
   }
-  return { present, tombstoned }
+  return { present, tombstoned, docs }
 }
 
 /** 由 RSS item 构造 EntryDoc（`feedId` 前缀保持全局一致，与用户/Bot 无关） */
@@ -216,69 +248,114 @@ async function updateFeedDoc(
 
 
 /**
- * 数一数「已存在的条目里有几条在源站被改过」。
+/**
+ * 已存在条目的**内容更新**。
  *
- * ## 为什么用长度 + 哈希而不是直接比字符串
+ * ## 为什么做这个
  *
- * 正文可能几十 KB，`content` 与 `summary` 各比一次就是几百 KB 的内存驻留；
- * 而这里只需要回答「变没变」。同一份内容长度与 sha1 同时相同即视为未变，
- * 代价是每个条目算一次哈希（毫秒级），换来不必把整份正文留着。
+ * 抓取路径原先对已存在条目写一次即定稿，于是「先发摘要、几分钟后补全文」的源永远
+ * 停在摘要；源站事后更正正文（改错字、补数据、加「更新：」段落）也收不到。
+ * Miniflux 默认会更新已存在条目（`IgnoreEntryUpdates` 可关）。
  *
- * ## 为什么必须 include_docs 全取
+ * ## 写放大的额度（这是当初没直接做的原因）
  *
- * CouchDB 的 `POST /_all_docs` **不支持 `fields` 投影**（那是 `_view` 的能力），
- * 所以要比内容就只能把整份文档取回来。这也是为什么这里把 chunk 控制在 500：
- * 一次 500 份带正文的文档进内存，在 2G 的机器上仍可接受；再大就要考虑
- * 分批或改用 `_view` 只取需要的字段（但那要额外的设计文档，当前不值得）。
+ * 每源保留 50 条（`DEFAULT_SOURCE_RETENTION_ENTRIES`），所以一轮最多比对 50 条 ——
+ * 而这份内容**已经**由 `partitionByExistence` 的 `include_docs` 取回来了
+ * （见那里的说明），不再有额外读取。真正的放大只在**命中修订**时：
+ * 每条一次 CouchDB 写，且同步到该库的每个浏览器。
  *
- * ## 为什么不写回
+ * 所以这里用 `windowMs` 再加一道闸门：**只更新发布时间在窗口内**的条目。
+ * 老条目的修订价值低（读者多半已经读过），而一次重写会让客户端重新收到整份正文、
+ * 甚至让已读状态与内容版本错位。默认 24h，可用 ENTRY_REVISION_WINDOW_HOURS 调。
  *
- * 见调用点的说明：先拿数据，再决定要不要开这个功能。
+ * ## 只改文本字段，不动图片
  *
- * @param present 已确认存在的 entryId 集合（来自 partitionByExistence）
+ * 正文变了，理论上图片集合也可能变。但重下图片要走下载 + AVIF 压缩（`withImageSlot`
+ * 进程级串行），代价比一次文档写高两个数量级，而旧图仍然能显示（只是可能与新正文
+ * 不完全对应）。所以这里只更新 `content` / `description` / `title`，`images` 与附件原样保留。
+ * 这是一个显式的取舍：**宁可图片稍旧，也不要为一次文字更正重跑整条图片流水线**。
+ *
+ * @returns 实际写回的条数
  */
-async function countRevisedEntries(
+export async function applyRevisions(
   scope: DocumentScope<unknown>,
   candidates: EntryCandidate[],
-  present: Set<string>,
+  docs: Map<string, { content?: string, description?: string }>,
+  windowMs: number,
+  nowMs: number,
 ): Promise<number> {
-  const targets = candidates.filter((c) => present.has(c.entryId))
-  if (targets.length === 0) return 0
+  if (docs.size === 0) return 0
 
-  let revised = 0
-  for (let i = 0; i < targets.length; i += EXISTENCE_CHECK_CHUNK) {
-    const chunk = targets.slice(i, i + EXISTENCE_CHECK_CHUNK)
-    const res = await scope.fetch({
-      keys: chunk.map((c) => c.entryId),
-      include_docs: true,
-    } as never) as { rows?: Array<{ key?: string, id?: string, doc?: { content?: string, description?: string } }> }
-
-    const stored = new Map<string, { content?: string, description?: string }>()
-    for (const row of res.rows ?? []) {
-      const id = row.key ?? row.id
-      if (id && row.doc) stored.set(id, row.doc)
-    }
-
-    for (const c of chunk) {
-      const old = stored.get(c.entryId)
-      if (!old) continue
-      // 与 buildEntry 的取值口径保持一致：content 回退 contentSnippet，description 回退 summary/contentSnippet
-      const nextContent = c.item.content ?? c.item.contentSnippet ?? ""
-      const nextDescription = c.item.summary ?? c.item.contentSnippet ?? ""
-      if (fingerprint(old.content) !== fingerprint(nextContent)
-        || fingerprint(old.description) !== fingerprint(nextDescription)) {
-        revised += 1
-      }
+  const targets: EntryCandidate[] = []
+  for (const c of candidates) {
+    const existing = docs.get(c.entryId)
+    if (!existing) continue
+    // 窗口闸门：只看发布时间足够新的条目
+    if (!isWithinRevisionWindow(c.item.pubDate ?? c.item.isoDate, windowMs, nowMs)) continue
+    // 与 buildEntry 的取值口径保持一致
+    const nextContent = c.item.content ?? c.item.contentSnippet ?? ""
+    const nextDescription = c.item.summary ?? c.item.contentSnippet ?? ""
+    if (fingerprint(existing.content) !== fingerprint(nextContent)
+      || fingerprint(existing.description) !== fingerprint(nextDescription)) {
+      targets.push(c)
     }
   }
-  return revised
+  if (targets.length === 0) return 0
+
+  // 逐条读改写：需要拿到**最新**的 _rev 才能更新（partition 时那份可能已过期）。
+  // 数量受窗口约束（一天内的新条目通常个位数），不必批量优化。
+  let updated = 0
+  for (const c of targets) {
+    try {
+      const current = await scope.get(c.entryId) as unknown as EntryDoc & { _rev: string }
+      const nextContent = c.item.content ?? c.item.contentSnippet ?? ""
+      const nextDescription = c.item.summary ?? c.item.contentSnippet ?? ""
+      // 再次确认：拿到最新版本后仍认为"确实变了"才写（避免与其它写路径打架）
+      if (fingerprint(current.content) === fingerprint(nextContent)
+        && fingerprint(current.description) === fingerprint(nextDescription)) continue
+
+      await scope.insert({
+        ...current,
+        content: nextContent,
+        description: nextDescription,
+        // 标题也可能被订正（错别字）；空标题时不覆盖成空串
+        ...(c.item.title ? { title: c.item.title } : {}),
+        // images / 附件 / insertedAt / publishedAt 全部保留，见函数头注释
+        revisedAt: new Date(nowMs).toISOString(),
+      } as never)
+      updated += 1
+    } catch {
+      // 单条更新失败（409 / 404）不影响其余：下一轮还会比对到它
+    }
+  }
+  return updated
 }
 
 /**
- * 内容指纹：指纹相同即视为未变（见 countRevisedEntries 的说明）。
+ * 这个发布时间的条目是否落在「允许更新」的窗口内。
  *
- * 导出是为了直接测：它是「判断条目有没有被修订」的唯一判据，错在这里会让统计
- * 全部失真 —— 而统计正是这一版唯一的目的。
+ * 抽成导出函数是为了让单测直接测**实现本身**，而不是在用例里复制一份判断逻辑
+ * （那样测试会与实现脱节，实现改了测试还绿着）。
+ *
+ * 解析不出发布时间时返回 false：宁可不动，也不要猜成"新条目"——
+ * 猜成新会让每次抓取都可能重写一份老内容。
+ */
+export function isWithinRevisionWindow(
+  pubDate: string | undefined | null,
+  windowMs: number,
+  nowMs: number = Date.now(),
+): boolean {
+  if (windowMs <= 0) return false // 窗口设 0 = 关闭
+  const published = Date.parse(pubDate ?? "")
+  if (!Number.isFinite(published)) return false
+  return nowMs - published <= windowMs
+}
+
+/**
+ * 内容指纹：指纹相同即视为未变（见 applyRevisions 的说明）。
+ *
+ * 导出是为了直接测：它是「判断条目有没有被修订」的唯一判据，错在这里会让
+ * 「要不要写回」的判断全部失真。
  */
 export function fingerprint(text: string | undefined | null): string {
   const value = text ?? ""
@@ -322,22 +399,19 @@ export async function fetchOwnerFeed(input: FetchOwnerFeedInput): Promise<FetchO
     deduped.add(entryId)
     candidates.push({ item, guid, entryId })
   }
-  const { present, tombstoned } = await partitionByExistence(store.scope, candidates)
+  const { present, tombstoned, docs } = await partitionByExistence(store.scope, candidates)
 
-  // ③' 已存在条目是否被源站修订过（**只统计，不写回**）。
+  // ③' 已存在条目若在源站被修订过，写回新的文本内容（见 applyRevisions）。
   //
-  // 为什么只统计：Miniflux 默认会更新已存在条目（`IgnoreEntryUpdates` 可关），
-  // 而这里写一次即定稿 —— 于是「先发摘要、几分钟后补全文」的源永远停在摘要。
-  // 但反过来「每轮全量 diff 所有条目」是真金白银的写放大（每个源每轮要多读 N 份
-  // 文档 + 可能重写），而收益取决于修订到底有多常见 —— 那是个**经验问题**，
-  // 不该靠推测决定。所以先只把数字报出来（worker 打日志），等有真实数据再决定
-  // 要不要开启写回，以及是否只对「发布时间在 N 小时内」的条目开启。
-  //
-  // 实现上按 entryId 取最小字段集比对，避免把整份 content 拉进内存比较两次：
-  // 只比 content/summary 的**长度与哈希**（同一份内容长度与哈希同时相同才算没变）。
-  const revisedEntries = present.size > 0
-    ? await countRevisedEntries(store.scope, candidates, present)
-    : 0
+  // 内容比对用的是 partitionByExistence 顺手带回来的那份（include_docs），
+  // 所以这一步**没有额外的读取成本** —— 代价只在真的命中修订时的那一次写。
+  const revisedEntries = await applyRevisions(
+    store.scope,
+    candidates,
+    docs,
+    REVISION_WINDOW_MS,
+    Date.now(),
+  )
 
   const newEntries: EntryDoc[] = []
   for (const { item, guid, entryId } of candidates) {
