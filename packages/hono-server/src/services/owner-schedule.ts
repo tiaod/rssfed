@@ -52,6 +52,22 @@ export interface SourceScheduleEntry {
    * 抓取成功时显式置 null 清掉 —— 否则一个恢复了的源会被上一轮的时间窗一直压着。
    */
   nextCheckAt?: string | null
+  /**
+   * 连续**解析**失败次数（内容拿到了、但解析不出 feed）。
+   *
+   * 与 `errorStreak` 分开：后者含网络错误（会自愈），这个只记「重试也没用」的那类。
+   * 到达上限后停止抓取（`fetchingStoppedAt`），由用户在界面上手动恢复。
+   */
+  parseFailStreak?: number
+  /**
+   * 因解析连续失败而被**自动停止**抓取的时刻。
+   *
+   * 停止而不是永久删除：订阅关系、已抓到的条目、已读状态都保留，用户修好地址
+   * （或源站修复）后点「恢复」即可继续。这与「暂停」是同一语义，只是触发者是系统。
+   */
+  fetchingStoppedAt?: string | null
+  /** 停止抓取的原因（给人看的一句话，展示在订阅状态里） */
+  fetchingStoppedReason?: string | null
 }
 
 export interface ScheduleState {

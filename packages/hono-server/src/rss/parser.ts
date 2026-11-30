@@ -152,15 +152,40 @@ export async function parseFeedUrl(url: string): Promise<ParsedFeed> {
   return result.feed
 }
 
+/**
+ * 正文拿到了、但解析不出 feed。
+ *
+ * 与网络错误分开是因为**重试的价值完全不同**：网络抖动、超时、429 都会自愈，
+ * 而「这个 URL 返回的是一张 HTML 登录页 / 一个 JSON API / 一份损坏的 XML」重试
+ * 一万次也是同一个结果。抓取路径据此决定是继续退避还是计入 `parseFailStreak`。
+ *
+ * 注意它**不**包含「格式能识别但内容为空」：空 feed 是合法的（新开的博客），
+ * 不该被当成解析失败。
+ */
+export class FeedParseError extends Error {
+  constructor(readonly detail: string, options?: { cause?: unknown }) {
+    super(detail, options)
+    this.name = "FeedParseError"
+  }
+}
+
 /** 解析 feed 字符串内容（RSS/Atom/RDF/JSON 自动识别并归一化） */
 export function parseFeedContent(content: string): ParsedFeed {
-  const result = parseFeed(content)
+  let result: ReturnType<typeof parseFeed>
+  try {
+    result = parseFeed(content)
+  } catch (err) {
+    // feedsmith 抛的是普通 Error（多种文案：Unrecognized feed format / Invalid feed format…）。
+    // 在这里统一包装成可判别的类型，调用方就不必去匹配文案字符串。
+    throw new FeedParseError(err instanceof Error ? err.message : String(err), { cause: err })
+  }
   switch (result.format) {
     case "rss": return normalizeRss(result.feed)
     case "atom": return normalizeAtom(result.feed)
     case "rdf": return normalizeRss(result.feed) // RDF 结构与 RSS 类似，复用归一化
     case "json": return normalizeJson(result.feed)
-    default: throw new Error(`Unsupported feed format: ${(result as { format: string }).format}`)
+    default:
+      throw new FeedParseError(`Unsupported feed format: ${(result as { format: string }).format}`)
   }
 }
 

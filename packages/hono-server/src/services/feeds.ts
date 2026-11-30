@@ -244,7 +244,14 @@ export async function setSubscriptionPaused(userId: string, feedId: string, paus
     }
     try {
       await userDb.insert({ ...doc, paused } as never)
-      await mergeSourceSchedule(dbName, feedId, { paused })
+      await mergeSourceSchedule(dbName, feedId, {
+        paused,
+        // 恢复（paused=false）同时意味着"再试一次"：清掉系统自动停止的状态与
+        // 解析失败计数，否则用户点了恢复也不会动（调度看到 fetchingStoppedAt 就跳过）。
+        ...(paused
+          ? {}
+          : { fetchingStoppedAt: null, fetchingStoppedReason: null, parseFailStreak: 0 }),
+      })
       return true
     } catch (err) {
       if ((err as { statusCode?: number })?.statusCode !== 409) throw err
@@ -324,8 +331,20 @@ export async function refetchFeed(userId: string, feedId: string): Promise<boole
   if (!parsed.ok) return false
 
   const dbName = await ensureTimelineDatabase(userId)
-  // 清掉失败计数与"刚抓过"的时间，让这一轮立刻入队并真正发请求
-  await mergeSourceSchedule(dbName, feedId, { errorStreak: 0, lastFetchedAt: undefined })
+  // 清掉失败计数与"刚抓过"的时间，让这一轮立刻入队并真正发请求。
+  //
+  // 同时清掉**自动停止**状态：被系统停掉的源如果不清，用户点「立即抓取」会看到
+  // 接口返回 200、队列也真的收下了 job，但调度侧看到 fetchingStoppedAt 直接跳过 ——
+  // 表现就是"点了没反应"。手动触发本身就是"再试一次"的意思。
+  await mergeSourceSchedule(dbName, feedId, {
+    errorStreak: 0,
+    lastFetchedAt: undefined,
+    fetchingStoppedAt: null,
+    fetchingStoppedReason: null,
+    parseFailStreak: 0,
+    // 上一轮的时间窗也一并清掉：手动刷新不该被系统写下的 nextCheckAt 挡住
+    nextCheckAt: null,
+  })
   await enqueueOwnerFetch({
     owner: { kind: "user", id: userId },
     feedId: parsed.feedId,
@@ -362,11 +381,15 @@ export async function listSubscriptionsForUser(userId: string) {
       // 脏订阅要给用户看见：它不会进抓取队列，也就永远不会有 lastErrorAt / errorStreak，
       // 只看 schedule 的话它会一直显示"活跃"—— 正是「订阅在、时间线不动」那个现象。
       const parsed = parseSubscription(doc)
+      // 被系统自动停止抓取的源也必须报 error：否则它会显示 "active"，
+      // 而实际上永远不会再发请求 —— 正是「订阅在、时间线不动」那个现象。
       const status = doc.paused === true || entry?.paused === true
         ? "paused" as const
         : !parsed.ok
           ? "error" as const
-          : entry?.lastErrorAt && (entry.errorStreak ?? 0) > 0 ? "error" as const : "active" as const
+          : entry?.fetchingStoppedAt
+            ? "error" as const
+            : entry?.lastErrorAt && (entry.errorStreak ?? 0) > 0 ? "error" as const : "active" as const
       return {
         feedId: doc.feedId,
         kind: "feed" as const,
@@ -379,7 +402,10 @@ export async function listSubscriptionsForUser(userId: string) {
         status,
         errorMessage: !parsed.ok
           ? describeSubscriptionReject(parsed.reason)
-          : status === "error" ? lastErrorLabel(entry) : undefined,
+          : entry?.fetchingStoppedAt
+            // 停止抓取的原因要原样告诉用户，并说明怎么恢复 —— 只说"出错了"等于让他无从下手
+            ? `${entry.fetchingStoppedReason ?? "连续解析失败"}。已停止自动抓取，修正地址或等源站修复后点「恢复」继续。`
+            : status === "error" ? lastErrorLabel(entry) : undefined,
         lastFetchedAt: entry?.lastFetchedAt,
         lastNewEntryAt: entry?.lastNewEntryAt,
         // 抓取地址：编辑订阅弹窗只读展示（前端离线时回退本地 FeedDoc）

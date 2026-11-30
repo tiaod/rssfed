@@ -47,6 +47,13 @@ export interface FeedScheduleState {
    * 它是绝对时刻而不是间隔，因为算的时候已经知道「从什么时候开始等」了。
    */
   nextCheckAt?: Date | null
+  /**
+   * 连续解析失败次数（内容拿到了但解析不出 feed）。
+   * 达到 `parseFailLimit` 后停止抓取，见 `shouldStopFetching`。
+   */
+  parseFailStreak?: number | null
+  /** 已被自动停止抓取（非空即停止），见 `shouldStopFetching` */
+  fetchingStoppedAt?: Date | null
 }
 
 export interface FetchScheduleOptions {
@@ -258,4 +265,38 @@ export function parseFeedTtl(ttl: unknown): number | null {
 export function nextCheckAtFrom(intervalMs: number | null, nowMs = Date.now()): Date | null {
   if (intervalMs === null || !Number.isFinite(intervalMs) || intervalMs <= 0) return null
   return new Date(nowMs + intervalMs)
+}
+
+// ── 解析失败上限（重试没用的那类错误） ────────────────────────────────────────
+
+/**
+ * 连续解析失败多少次后停止抓取。
+ *
+ * 对齐 Miniflux 的 `POLLING_PARSING_ERROR_LIMIT`（默认 3，且它的文档明确说
+ * 「到达后必须由用户手动刷新」，见 configuration.html）。
+ *
+ * 为什么必须设上限：网络错误会自愈（重试有意义），但「这个 URL 返回的是 HTML 登录页 /
+ * 一个 JSON API / 一份坏掉的 XML」重试一万次也是同一个结果。现在这类源会永久以 6h
+ * 间隔重试 —— 占用队列、白费流量，而用户看到的是「订阅在、时间线不动」。
+ *
+ * 为什么是 3 而不是 1：源站可能短暂地吐出一张维护页 / Cloudflare 挑战页，一次失败
+ * 就永久停掉太激进。
+ */
+export const DEFAULT_PARSE_FAIL_LIMIT = 3
+
+/**
+ * 这次应该停止抓取吗？返回停止原因（给人看的一句话），不该停时返回 null。
+ *
+ * **只对解析失败计数**，且只在 `parseFailStreak` 达到上限时返回原因。
+ * 网络/HTTP 错误绝不触发停止：它们的退避由 `errorStreak` + `Retry-After` 负责。
+ */
+export function shouldStopFetching(
+  state: Pick<FeedScheduleState, "parseFailStreak" | "fetchingStoppedAt">,
+  limit: number = DEFAULT_PARSE_FAIL_LIMIT,
+): string | null {
+  // 已经停过就不再重复判定（保持首次停止时的原因，便于用户看到最初那次）
+  if (state.fetchingStoppedAt) return null
+  const streak = state.parseFailStreak ?? 0
+  if (streak < limit) return null
+  return `连续 ${streak} 次无法解析成订阅源（可能已不是 RSS/Atom，或返回了登录页/维护页）`
 }

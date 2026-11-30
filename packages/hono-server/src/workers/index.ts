@@ -6,9 +6,9 @@ import { connection, createWorkerConnection } from "./connection"
 import { envInt } from "../env"
 import { fetchOwnerFeed, normalizeRetention } from "../services/owner-fetch"
 import { mergeSourceSchedule, readSchedule } from "../services/owner-schedule"
-import { isFeedDue, fetchIntervalMs, feedJitterMs, nextCheckAtFrom, type FetchScheduleOptions } from "./fetch-schedule"
+import { isFeedDue, fetchIntervalMs, feedJitterMs, nextCheckAtFrom, shouldStopFetching, type FetchScheduleOptions } from "./fetch-schedule"
 import { parseSubscription, normalizeFeedUrl, type ParsedSubscription } from "../couchdb/subscription-doc"
-import { HttpStatusError } from "../rss/parser"
+import { FeedParseError, HttpStatusError } from "../rss/parser"
 import { collectScheduleTargets } from "../services/owner-platform"
 import { listBotSubscribers, syncBotEntriesToUser } from "../services/bot-subscription-sync"
 import { recordFetchRound } from "../services/timeline-events"
@@ -135,6 +135,8 @@ export async function runFetchJob(job: Job<FetchJobData>): Promise<{
       lastFetchedAt: startedAt.toISOString(),
       ...(result.newEntries > 0 ? { lastNewEntryAt: startedAt.toISOString() } : {}),
       errorStreak: 0,
+      // 抓成功了就说明能解析（哪怕是空 feed）：清掉解析失败计数与自动停止状态
+      parseFailStreak: 0,
       hasValidators,
       retentionEntries,
       // 源站自己声明的节奏优先于自适应降频：<ttl> / Cache-Control / Expires 说"60 分钟内
@@ -170,6 +172,10 @@ export async function runFetchJob(job: Job<FetchJobData>): Promise<{
     }
   } catch (err) {
     const previous = entry?.errorStreak ?? 0
+    // 解析失败单独计数：这类错误重试没用，到达上限就停下来（见 shouldStopFetching）。
+    // 网络/HTTP 错误不碰这个计数器 —— 它们会自愈，只走 errorStreak 退避。
+    const isParseFail = err instanceof FeedParseError
+    const parseFailStreak = isParseFail ? (entry?.parseFailStreak ?? 0) + 1 : 0
     // 源站明确说了「等到 X 点」（429/503 + Retry-After）：按它说的等，不要再叠加
     // 自己的 errorStreak 退避。两者取**更晚**的那个，因为目的都是"别现在再来"。
     const serverWaitMs = err instanceof HttpStatusError ? err.retryAfterMs : undefined
@@ -179,13 +185,25 @@ export async function runFetchJob(job: Job<FetchJobData>): Promise<{
       startedAt.getTime(),
     )
     const waitMs = Math.max(serverWaitMs ?? 0, backoffMs)
+    // 达到上限就自动停止抓取（保留订阅与已抓内容），把原因写给用户看
+    const stopReason = shouldStopFetching({ parseFailStreak })
     await mergeSourceSchedule(ownerDbName, feedId, {
       // 失败也算"抓过一次"，否则坏源会被同一轮反复重试
       lastFetchedAt: startedAt.toISOString(),
       lastErrorAt: startedAt.toISOString(),
       errorStreak: previous + 1,
+      parseFailStreak,
+      // 成功路径会把它清回 0；这里只在真的判定停止时写非空
+      ...(stopReason
+        ? { fetchingStoppedAt: startedAt.toISOString(), fetchingStoppedReason: stopReason }
+        : {}),
       nextCheckAt: nextCheckAtFrom(waitMs, startedAt.getTime())?.toISOString() ?? null,
     }).catch(() => {})
+
+    if (stopReason) {
+      // 这条必须打日志：停止抓取是"静默"的一种形式，服务端要留痕
+      console.warn(`[Fetch] ${owner.kind}=${owner.id} 源=${feedId} 已停止抓取：${stopReason}`)
+    }
     // 失败同样记进本轮：同步日志里「失败 N 个源」就是靠这一行
     fetchRounds.note(roundKey(owner.kind, owner.id), roundToken, { failures: 1 })
     throw err
@@ -468,6 +486,10 @@ async function runScheduleRound(): Promise<void> {
     const due = sources.filter((source) => {
       if (source.paused) return false
       const entry = schedule?.sources?.[source.feedId]
+      // 被自动停止抓取的源直接跳过：不做网络请求。
+      // 但**不是**静默的 —— 订阅列表的 status 会显示 error 并带上 fetchingStoppedReason
+      // （见 services/feeds.ts），用户能看见为什么不动、也知道该做什么。
+      if (entry?.fetchingStoppedAt) return false
       return isFeedDue({
         lastFetchedAt: entry?.lastFetchedAt ? new Date(entry.lastFetchedAt) : null,
         lastNewEntryAt: entry?.lastNewEntryAt ? new Date(entry.lastNewEntryAt) : null,

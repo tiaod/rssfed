@@ -405,6 +405,34 @@
   写死在 Caddyfile 里会与运行时配置漂移。实际拦截已在前端 `resolveIframeSrc`
   完成（见 `utils/iframePolicy.ts`），所以这里放宽到 `https:`。
 
+### 坏源永久重试：解析失败从不放弃
+
+- **现象**：某些订阅在同步日志里每轮都记「失败 N 个源」，`lastErrorAt` 一直更新，
+  但 `errorStreak` 到 5 之后就不再增长（退避封顶 6h），于是这个源**永远**以 6 小时
+  一次的节奏重试 —— 占队列、白费流量，而用户看到的是「订阅在、时间线不动」。
+- **原因**：所有失败都走同一个 `errorStreak` 指数退避，没有区分「会自愈的」和
+  「重试没用的」。而后者（这个 URL 已经是 HTML 登录页 / 一个 JSON API / 一份坏 XML）
+  重试一万次也是同一个结果。对照 Miniflux：有独立的 `POLLING_PARSING_ERROR_LIMIT`
+  （默认 3），到达后停止轮询、必须由用户手动刷新。
+- **解法**：
+  - `FeedParseError` 把「内容拿到了但解析不出 feed」与网络错误分开
+    （feedsmith 抛的是普通 Error，多种文案，不适合调用方匹配字符串）；
+  - `parseFailStreak` 与 `errorStreak` 是**两个独立计数器**，只有前者触发停止；
+  - `shouldStopFetching()` 达上限返回可读原因，写入 `fetchingStoppedAt` /
+    `fetchingStoppedReason`，调度侧见到 `fetchingStoppedAt` 直接跳过（不发请求）。
+- **为什么只对解析失败计数**：若把网络错误也算进来，一个被墙的源（连续超时）会在
+  几次之后被永久停掉 —— 而那类源正是最需要继续重试的（换代理线路、节点恢复都能自愈）。
+- **为什么是 3 不是 1**：源站可能短暂吐出维护页 / Cloudflare 挑战页，一次就永久停太激进。
+- **"停止"不是"静默"**：这是这套设计里最容易被做坏的一环。三处必须同时改，少一处
+  就退化成「订阅在、时间线不动」：
+  1. `services/feeds.ts` 的 `status`：`fetchingStoppedAt` 非空时报 `error`（否则显示 active）；
+  2. `errorMessage`：带上原因并告诉用户怎么恢复（只说"出错了"等于无从下手）；
+  3. **恢复入口**：`setSubscriptionPaused(false)` 与 `refetchFeed()` 都要清掉
+     `fetchingStoppedAt` / `parseFailStreak`。只清 paused 的话，用户点「恢复」或
+     「立即抓取」会看到接口 200、job 也入队了，但调度侧照样跳过 —— 就是"点了没反应"。
+- **空 feed 不算失败**：合法但零条目的源（新开的博客）必须判成功，否则一个正常源
+  会在三次之后被自动停掉。用例 `fetch-parse-limit.test.ts` 钉了这一条。
+
 ### 中文源抓进来全是乱码（`body.toString("utf-8")`）
 
 - **现象**：GBK/GB2312 编码的中文 RSS，标题和正文入库后是一串 `���ı���`。
