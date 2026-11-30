@@ -58,7 +58,7 @@ timeout: 300
 # postgres/redis/rsshub 这些 `alpine`/`latest` 标签的本地镜像 `RepoDigests` 为空，
 # doco-cd 于是判成「deployed image has no digest」→ 栈永远「偏离」→ 每轮都
 # `docker compose up -d` 整栈重建（实测 24 小时内 `deploying stack` 24 次，
-# 每次新建容器，容器内 `docker.ini` 随之丢失；见 docs/troubleshooting.md 的 401 一条）。
+# 每次新建容器，容器内 `docker.ini` 随之丢失；见 docs/troubleshooting/couchdb.md 的 401 一条）。
 # 我们的镜像用不可变 `sha-` tag，git 变更本身已能可靠触发部署，核对 digest 是多余的一步。
 force_image_pull: false
 

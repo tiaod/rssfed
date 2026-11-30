@@ -15,7 +15,7 @@ import { LOCAL_VIEWS } from '~/utils/localViews'
  * CSP 不放行 eval 时，编译抛 `EvalError`，而 `queryViewFrom` 的 catch 把它吞成空数组 ——
  * 于是「本地库有几千条」与「列表空态」在界面上完全一样，同步计数还在涨、右栏体积也正常。
  * 这个组合极难自查，实测就是靠 `_design` 建了两个索引库、`document-store` 却全是 0 行
- * 才定位到（见 docs/troubleshooting.md）。
+ * 才定位到（见 docs/troubleshooting/security-and-csp.md）。
  *
  * 所以这里对**两处** CSP 做字面量断言：浏览器对多个 CSP 头取**交集**，
  * 只改 nuxt.config 而漏了 Caddyfile，结论仍然是「被拦」—— 改一处等于没改。

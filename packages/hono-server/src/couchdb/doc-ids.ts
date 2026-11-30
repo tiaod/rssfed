@@ -3,7 +3,7 @@
  *
  * **存量** feedId 派生自 URL 的 base64url，约 1/64 含前导 `_`，而 CouchDB 保留 `_` 开头的
  * 文档 id —— 这类源的 FeedDoc 永远写不进去，而 `updateFeedDoc` 跑在写条目之前且没有
- * try/catch，于是整轮抓取每次都失败（现象与排查见 `docs/troubleshooting.md` 的
+ * try/catch，于是整轮抓取每次都失败（现象与排查见 `docs/troubleshooting/couchdb.md` 的
  * 「约 1/64 的源『订阅在、队列在跑、这个源永远抓不动』」）。
  *
  * 新订阅的 feedId 是随机生成的（见 subscription-doc.ts 的 `generateFeedId`，字母表不含 `_`），

@@ -27,7 +27,8 @@ export const user = pgTable("user", {
    * 会问「是否 truncate 表」，而生产 migrate 跑的是 `push --force`（自动批准数据丢失语句）——
    * 为一个装饰性约束冒清空 `user` 表的风险不值得。库名是 24 位随机串，撞名概率可忽略；
    * 万一真撞上，`ensureTimelineDatabase` 会重设该库 `_security`，表现为其中一个用户读不到库，
-   * 处置方式与「库被手工删掉」相同（置空库名重建，见 docs/troubleshooting.md）。
+   * 处置方式与「库被手工删掉」相同（置空库名重建，见 docs/troubleshooting/couchdb.md 的
+   * 「同步全报 `Database does not exist`」）。
    */
   timelineDbName: text("timeline_db_name"),
 });

@@ -176,7 +176,7 @@ const generateDbNameSuffix = customAlphabet("0123456789abcdefghijklmnopqrstuvwxy
  * 本服务自己创建的库名前缀白名单（代理只转发这些库名，别的名字一律拒）。
  *
  * 历史上还有 `user-state_`：用户状态与聚合条目分两个库。合并成单库后不再创建，
- * 也不再放行（老库已废弃，见 docs/troubleshooting.md）。
+ * 也不再放行（老库已废弃，见 docs/troubleshooting/removed-mechanisms.md）。
  */
 const OWNED_DB_PREFIXES = [COUCHDB_BOT_PREFIX, COUCHDB_USER_TIMELINE_PREFIX]
 

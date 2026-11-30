@@ -90,7 +90,7 @@ async function main(): Promise<void> {
       console.error(
         "\n最常见的原因是 `drizzle-kit push` 撞上交互提示（例如重命名确认）后报错却退出 0。"
         + "\n先在本地看它要做什么：pnpm --filter @rssfed/hono-server exec drizzle-kit push --verbose"
-        + "\n详见 docs/troubleshooting.md 的「migrate 容器退出码 0，但表/列根本没建出来」。\n",
+        + "\n详见 docs/troubleshooting/deployment.md 的「migrate 容器退出码 0，但表/列根本没建出来」。\n",
       )
       process.exit(1)
     }

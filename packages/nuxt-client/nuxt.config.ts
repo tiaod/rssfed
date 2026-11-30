@@ -99,7 +99,7 @@ export default defineNuxtConfig({
       // 注意：不要在这里添加 /api/** 的全局代理规则，
       // 否则会覆盖 @nuxt/icon 等模块的服务端路由。
       // 生产反代同理：/api/_nuxt_icon/* 必须留在 Nuxt 上，不能跟着 /api/* 转给后端，
-      // 否则线上图标整片空白（见 deploy/Caddyfile 与 docs/troubleshooting.md）。
+      // 否则线上图标整片空白（见 deploy/Caddyfile 与 docs/troubleshooting/reverse-proxy.md）。
     }
   },
 
