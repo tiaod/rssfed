@@ -28,6 +28,7 @@
     "dompurify": "^3.4.15",
     "lxgw-wenkai-screen-web": "1.530.0",
     "nuxt": "^4.4.6",
+    "nuxt-security": "^2.7.0",
     "pinia": "^3.0.4",
     "pouchdb-browser": "^9.0.0",
     "pouchdb-find": "^9.0.0",

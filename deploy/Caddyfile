@@ -138,9 +138,18 @@
 	# @backend / @nuxt_pages / @not_pages 三个 matcher 由它一次给出，不再各写一遍。
 	import backend_routes
 
-	# 页面：完整策略（已含 frame-ancestors）
+	# 页面：兜底策略（不含 nonce，见下面「与 nuxt-security 的关系」）
 	header @nuxt_pages Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self'; frame-src https:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 
+	# ── 与 nuxt-security 的关系（两处都留着，是纵深而非重复）──────────────
+	# Nuxt 那一侧（nuxt.config.ts 的 security.headers）也会下发一条**带 nonce** 的 CSP。
+	# 浏览器对**多个** Content-Security-Policy 头取**交集**（更严者胜），实测确认：
+	#   - 只发 Caddy 的 'unsafe-inline' 策略      → 内联脚本可执行
+	#   - 只发 Nuxt 的 nonce 策略                 → 内联脚本被拦
+	#   - 两条同时发（顺序无关）                  → 内联脚本**仍被拦**
+	# 所以这里那条 'unsafe-inline' 不会架空 Nuxt 的 nonce 策略；它只是 Nuxt 渲染失败、
+	# 没有 nonce 头时的兜底（否则那种边缘情况下内联脚本全挂、页面可能白屏）。
+	# 不要为了"看起来干净"删掉这条 header —— 那会让 Nuxt 出问题时的降级路径更差。
 	# 非页面（API / 联邦 / 管理台）：只发防嵌套。
 	# 这些响应不是 HTML 文档，页面级指令对它们没有意义；但管理台是 HTML，
 	# 同样不能被人 iframe 套走。

@@ -380,7 +380,10 @@
   （`window.__NUXT__` 存在、`class="light"` 被内联脚本加上）。
   只跑 `caddy validate` 会漏掉这类问题。
 
-### 为什么 CSP 的 script-src 里有 'unsafe-inline'
+### 为什么 Caddyfile 的 CSP 里还留着 'unsafe-inline'
+
+> 现状：Nuxt 侧已用 nuxt-security 注入 nonce（见下面「用 nuxt-security 补 nonce」），
+> Caddy 这条**只是兜底**，不再是唯一防线。两者叠加时浏览器取交集，实测更严者生效。
 
 - **不是偷懒**：Nuxt SSR 的每个页面都输出 **6 个内联可执行脚本**（不是 JSON-LD）：
   1. `rssfed-site-settings` 的 localStorage 预读（首屏防白闪）
@@ -580,6 +583,46 @@
 - **验证**：`eslint` 在有错时退出码 1、干净时 0，所以 `run: pnpm run lint` 会真的挡住
   （用一条故意违规的临时文件实测过）。workflow 的 YAML 用 `yaml.safe_load` 解析并断言
   `Lint` 步骤在 `Test` 之前 —— 光看 diff 容易漏掉步骤顺序问题。
+
+### 用 nuxt-security 补 nonce（替代 'unsafe-inline'）
+
+- **为什么需要**：Caddy 是流式反代、拿不到 Nuxt 的渲染上下文，没法给 SSR 输出的
+  6 个内联脚本打 nonce，只能放行 `'unsafe-inline'` —— 那等于脚本防护基本没生效。
+- **解法**：`nuxt-security` 的 `40-cspSsrNonce` 插件挂在 Nitro 的 `render:html` 上，
+  在 HTML 生成时给每个 `<script>` / `<style>` / `<link>` 打 nonce，并把同一个值写进
+  CSP 头。这正好是 Caddy 做不到的那一步。
+- **关键原理**：按 CSP3，`script-src` 里只要出现 `'nonce-xxx'`，同一策略内的
+  `'unsafe-inline'` 就被忽略。所以 `nuxt.config.ts` 里**不写** unsafe-inline。
+- **两条 CSP 同时存在会怎样**（实测，别凭直觉）：浏览器对**多个** CSP 头取**交集**：
+  | 场景 | 内联脚本 |
+  | --- | --- |
+  | 只发 Caddy 的 `'unsafe-inline'` | 可执行 |
+  | 只发 Nuxt 的 nonce 策略 | 被拦 |
+  | 两条同时发（顺序无关） | **被拦** |
+  → 所以 Caddy 那条的 `'unsafe-inline'` **不会架空** nonce 策略，它只是 Nuxt 渲染失败
+  （没有 nonce 头）时的兜底。不要为"看起来干净"删掉它。
+- **踩过的两个坑**：
+  1. **`upgrade-insecure-requests` 会继承默认值**。传的 `contentSecurityPolicy` 对象是
+     **浅合并**进默认 config 的，默认里它是 `true`，不显式写 `false` 就会带上 ——
+     本地 http 试跑时浏览器把同源资源全升级成 https，整站打不开。
+     第一次验证时确实在 CSP 头里看到它，漏了这条。
+  2. **选项名要照 `ModuleOptions` 写**。SRI 那个叫 `sri` 而不是 `subresourceIntegrity`，
+     写错 `nuxt typecheck` 会报 TS2353。
+- **dev 的 connect-src**：前后端分端口，登录态查询走 `localhost:3001`。不额外放行会
+  **登录不上**（better-auth 的 `/api/auth/get-session` 被拒，按钮点了没反应）。
+  所以 `connect-src` 在 isDev 时追加 `backendOrigin`；生产产物里只有 `'self'`
+  （已 grep 构建产物确认，dev 的 origin 不会漏进去）。
+- **只开非ce 相关能力**：nuxt-security 默认还开 rateLimiter / requestSizeLimiter /
+  xssValidator / csrf / sri / corsHandler / allowedMethodsRestricter，全部显式关掉。
+  理由：限流在反代层考虑（在 Nuxt 层加内存 LRU 限流，多副本时失真且影响 PouchDB
+  的大量小请求）；上传/表单走 Hono，到不了 Nuxt；SRI 会与 SW 预缓存清单的版本机制打架。
+- **验证方式**：`curl -I` 看 CSP 头里有 nonce 且无 upgrade-insecure-requests；
+  数页面里 `nonce="..."` 的个数；再用无头 Chrome 确认 `window.__NUXT__` 存在、
+  `class="light"` 被内联脚本设置、CSP 违规数为 0。生产产物另外起
+  `node .output/server/index.mjs` 验一遍（dev 能跑不代表 build 产物对）。
+- **构建内存**：`npx nuxt build` 在本机默认 heap 下会 OOM（7.9G 机器、Node 默认约 2G），
+  加 `NODE_OPTIONS=--max-old-space-size=6144` 可过。CI 的 runner 内存更大；
+  但本地要构建映像时得记得这条。
 
 ### 中文源抓进来全是乱码（`body.toString("utf-8")`）
 

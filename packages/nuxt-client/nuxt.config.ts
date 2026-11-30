@@ -17,13 +17,27 @@ import { generateServiceWorkerManifest } from './build/generate-sw-manifest'
 const isDev = process.env.NODE_ENV !== 'production'
 /** 后端地址：与 runtimeConfig.public.apiBaseUrl 的默认值保持一致 */
 const backendBaseUrl = process.env.NUXT_PUBLIC_API_BASE_URL ?? 'http://localhost:3001'
+/**
+ * 后端 origin（scheme + host + port），给 dev 的 CSP connect-src 用。
+ *
+ * 取不到（配置写错）时回退空串 —— 那时 connect-src 只剩 'self'，
+ * 表现是开发环境登录不上而不是构建失败，与"配置写错不该让进程起不来"的口径一致。
+ */
+const backendOrigin = (() => {
+  try {
+    return new URL(backendBaseUrl).origin
+  } catch {
+    return ''
+  }
+})()
 
 export default defineNuxtConfig({
   modules: [
     '@nuxt/eslint',
     '@nuxt/ui',
     '@pinia/nuxt',
-    '@vueuse/nuxt'
+    '@vueuse/nuxt',
+    'nuxt-security'
   ],
 
   devtools: {
@@ -171,5 +185,120 @@ export default defineNuxtConfig({
         'lucide:x'
       ]
     }
+  },
+
+  /**
+   * 内容安全策略 —— 用 nuxt-security 在 **Nitro 层**注入 nonce，替代 Caddyfile 里那条
+   * `script-src 'self' 'unsafe-inline'`。
+   *
+   * ## 为什么需要它（Caddy 那条 CSP 的已知弱点）
+   *
+   * Nuxt SSR 每页输出 6 个内联可执行脚本（site-settings 预读、devtools metric、
+   * color-mode、`__NUXT__` config）。Caddy 是流式反代、拿不到渲染上下文，没法给它们
+   * 打 nonce，只能放行 `'unsafe-inline'` —— 而那等于**脚本防护基本没生效**
+   * （正文是订阅源任意 HTML，这里的价值主要是 base-uri / object-src）。
+   *
+   * nuxt-security 的 `40-cspSsrNonce` 插件挂在 `render:html` 上，正好能在 HTML 生成时
+   * 给每个 `<script>` / `<style>` / `<link>` 打 nonce，并把同一个值写进 CSP 头。
+   * 于是在服务端就完成了 Caddy 做不到的那一步。
+   *
+   * ## 关键：nonce 存在时浏览器**忽略** 'unsafe-inline'
+   *
+   * 按 CSP3 规定，`script-src` 里只要出现 `'nonce-xxx'`，`'unsafe-inline'` 就被忽略。
+   * 所以这里**不写** 'unsafe-inline'，但也**不该**依赖"写了也没用"——
+   * 显式不写，读代码的人才知道意图。
+   *
+   * ## 与 Caddyfile 的关系（两处都留着，不要删）
+   *
+   * - Caddy 的 CSP 覆盖**全部**页面响应，包括 Nuxt 渲染失败的边缘情况；
+   * - nuxt-security 的 CSP 覆盖 Nuxt 渲染出的 HTML，且带 nonce。
+   * 浏览器对**多个** CSP 头取**交集**，所以两者叠加是更严而不是互相覆盖 ——
+   * （Caddy `header` 指令对同一个响应头是覆盖语义，那是 Caddy 内部的事，
+   * 这里说的是浏览器同时收到两个 CSP 头的行为。）
+   * 前提是两边的指令集不能互相矛盾，所以下面所有取值都与 Caddyfile 对齐。
+   */
+  security: {
+    // 只保留 CSP / nonce 相关能力，其余默认值逐个关掉。
+    //
+    // 为什么要关：nuxt-security 默认会开 rateLimiter（150 请求/5 分钟/IP）、
+    // requestSizeLimiter、xssValidator、CSRF、SRI 等。本项目的：
+    //   - 限流已在反代层考虑，Nuxt 只服务页面与 PouchDB 代理，
+    //     在 Nuxt 层再加一层内存 LRU 限流会在多副本时失真、且影响离线同步的大量小请求；
+    //   - 上传/表单走 Hono（/api/*），到不了 Nuxt；
+    //   - SRI 会给静态资源算哈希，而 SW 预缓存清单与 /_nuxt/* 的版本号策略已经由
+    //     build/generate-sw-manifest.ts 管着，两套机制叠加容易在发版后互相打架。
+    // 关掉它们让这个模块**只做一件事**：给 HTML 打 nonce + 下发 CSP 头。
+    headers: {
+      contentSecurityPolicy: {
+        'default-src': ['\'self\''],
+        // nonce 由 40-cspSsrNonce 在 render:html 时注入到每个 <script> 上。
+        // 不写 'unsafe-inline'：见上面 CSP3 的说明。
+        // 'strict-dynamic' 会忽略 host 白名单、只信任被 nonce 脚本动态加载的脚本 ——
+        // Nuxt 的 entry.async.js 正是由带 nonce 的 <script type=module> 加载的，
+        // 所以它能工作；但 PouchDB / better-auth 有些动态注入路径，先不开，
+        // 等验证过再考虑收紧。
+        'script-src': ['\'self\'', '\'nonce-{{nonce}}\''],
+        // 内联 style 属性（图片占位、iframe 尺寸）与 Nuxt UI 注入的样式需要它。
+        // nonce 管不到 `style=""` 这类**属性**，所以这里确实需要 unsafe-inline。
+        'style-src': ['\'self\'', '\'unsafe-inline\''],
+        // blob: 是必需的：正文图与源图标都经 URL.createObjectURL 换成 blob URL（离线图片）。
+        // https: 是因为正文图片可能直连外站（未缓存时回退原 URL）。
+        'img-src': ['\'self\'', 'data:', 'blob:', 'https:'],
+        // 同上：<video>/<audio> 的封面与直链。
+        'media-src': ['\'self\'', 'blob:', 'https:'],
+        'font-src': ['\'self\'', 'data:'],
+        // PouchDB 复制走同源 HTTP；生产 NUXT_PUBLIC_API_BASE_URL = PUBLIC_URL（同域），
+        // 所以生产只需要 'self'。
+        //
+        // dev 例外：前后端分端口（3000 / 3001），登录态查询与 PouchDB 代理都直连 3001。
+        // 不加这一条的话开发环境会**登录不上**（实测 better-auth 的
+        // /api/auth/get-session 被 connect-src 拒绝，登录按钮点了没反应）。
+        // 只在 isDev 时追加，生产产物里不会出现这个 origin。
+        'connect-src': isDev ? ['\'self\'', backendOrigin] : ['\'self\''],
+        // 正文里的 iframe 播放器。白名单由管理员在后台维护、会变，写死会漂移；
+        // 实际拦截已在前端 resolveIframeSrc 完成（见 app/utils/iframePolicy.ts）。
+        'frame-src': ['https:'],
+        'object-src': ['\'none\''],
+        // 防 <base> 劫持页面内所有相对地址 —— 对 XSS 是实打实的加成。
+        'base-uri': ['\'self\''],
+        'form-action': ['\'self\''],
+        // 与 Caddyfile 一致：不允许被任何上游 iframe（点击劫持）。
+        // 默认值是 'self'，对带管理台的应用太宽。
+        'frame-ancestors': ['\'none\''],
+        // ⚠️ 必须**显式关掉**：nuxt-security 的默认 config 里它是 true，而这里传的
+        // contentSecurityPolicy 对象是**浅合并**进默认值的 —— 不写就继承 true。
+        // 后果：本地用 http 试跑时浏览器把同源资源全升级成 https，整站打不开
+        // （第一次验证时漏了这条，CSP 头里确实带着 upgrade-insecure-requests）。
+        'upgrade-insecure-requests': false
+      },
+      // 其余安全头交给 Caddyfile 统一管理，避免两处各自下发、值不一致时以哪个为准说不清。
+      // 例外：这几个留着无害且 nuxt-security 默认为合理值，但显式关掉更清楚。
+      crossOriginEmbedderPolicy: false,
+      crossOriginOpenerPolicy: false,
+      crossOriginResourcePolicy: false,
+      originAgentCluster: false,
+      strictTransportSecurity: false,
+      xFrameOptions: false,
+      xXSSProtection: false,
+      xDNSPrefetchControl: false,
+      xDownloadOptions: false,
+      xPermittedCrossDomainPolicies: false,
+      referrerPolicy: false,
+      permissionsPolicy: false
+    },
+    // 下面这些都是"默认开"，本项目不需要（理由见上面 headers 的注释）。
+    // 选项名以 ModuleOptions 为准：SRI 那个是 `sri`，不是 subresourceIntegrity
+    // （写错会过 tsc 吗？不会 —— 它会让 nuxt typecheck 报 TS2353，别凭印象写）。
+    enabled: true,
+    rateLimiter: false,
+    requestSizeLimiter: false,
+    xssValidator: false,
+    sri: false,
+    csrf: false,
+    corsHandler: false,
+    allowedMethodsRestricter: false,
+    // nonce 是本模块存在的**唯一理由**，必须开
+    nonce: true,
+    hidePoweredBy: true
   }
 })
