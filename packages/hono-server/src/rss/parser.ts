@@ -8,6 +8,7 @@ import { HttpsProxyAgent } from "https-proxy-agent"
 import { rewriteRssHubUrl, rssHubBaseUrl } from "./rsshub"
 import { allowTrustedEndpoint, assertFetchableUrl, guardedHttpAgent, guardedHttpsAgent } from "./ssrf-guard"
 import { envInt } from "../env"
+import { withHostSlot } from "../utils/host-pacing"
 import { parseRetryAfter, parseServerPacing } from "../workers/fetch-schedule"
 
 /**
@@ -714,6 +715,17 @@ function rememberRoute(host: string, prefer: "proxy" | "direct"): void {
  * 所以「哪条链路能用」的记忆也是两边共享的。
  */
 export async function withProxyFallback<T>(url: string, request: (useProxy: boolean) => Promise<T>): Promise<T> {
+  // 每主机串行闸门（见 utils/host-pacing.ts）：同一个站的多个源不该同时被打。
+  // 放在这里能覆盖所有出网请求 —— feed 抓取与图片下载都走这个函数。
+  //
+  // 代价（已知且接受）：名额包住了**整条 fallback**，所以"代理挂死 10s → 再试直连"
+  // 的期间，该 host 的其它请求也在排队。严格说代理超时那次并没有打到目标站，
+  // 本可以不占名额；但把名额收窄到单次 attempt 会让代码复杂不少，而收益只在
+  // 「代理坏了」时才体现 —— 那种情况下整条链路本来就慢，多等几秒不是瓶颈。
+  return withHostSlot(url, () => withProxyFallbackInner(url, request))
+}
+
+async function withProxyFallbackInner<T>(url: string, request: (useProxy: boolean) => Promise<T>): Promise<T> {
   if (!shouldProxy(url)) return request(false)
 
   const host = urlHost(url)
