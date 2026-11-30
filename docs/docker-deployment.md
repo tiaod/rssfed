@@ -39,7 +39,7 @@ docker compose --env-file .env.production -f docker-compose.prod.yml --profile t
 ```bash
 docker compose --env-file .env.production -f docker-compose.prod.yml ps
 curl -s https://<你的域名>/api/health          # {"status":"ok"}
-curl -s -o /dev/null -w '%{http_code}\n' https://<你的域名>/.well-known/nodeinfo  # 200 即联邦端点可达（当前 links 为空，见 troubleshooting）
+curl -s -o /dev/null -w '%{http_code}\n' https://<你的域名>/.well-known/nodeinfo  # 200 即联邦端点可达（当前 links 为空，见 troubleshooting/reverse-proxy.md）
 ```
 
 首屏可用后，用 `ADMIN_EMAIL` / `ADMIN_PASSWORD` 引导创建的管理员账号登录（见 [.env.production.example](../.env.production.example)），或在站点注册首个账号。
@@ -103,7 +103,7 @@ docker build --target web    -t rssfed-web:latest    .
 
 **只转 `/api/*` 是最常见的踩坑**：ActivityPub 端点挂在 Hono 的 `app.all("*")` 兜底上，漏了 `/mcp`、`/.well-known/*`、`/ap/*` 会让联邦与 MCP 整体 404。
 
-其中 **`/ap/*` 最阴**：webfinger 走 `/.well-known/*`，能正常返回 200；外部实例据此拿到 `/ap/actor/{username}` 再回来取时才发现 404，外部表现为「能搜到账号、但无法关注 / 账号加载不出来」，而站点首页完全正常。排障口径见 [troubleshooting.md](troubleshooting.md)。
+其中 **`/ap/*` 最阴**：webfinger 走 `/.well-known/*`，能正常返回 200；外部实例据此拿到 `/ap/actor/{username}` 再回来取时才发现 404，外部表现为「能搜到账号、但无法关注 / 账号加载不出来」，而站点首页完全正常。排障口径见 [reverse-proxy.md](troubleshooting/reverse-proxy.md#webfinger-正常但-actor-取不到反代漏放行-ap)。
 
 用自建 Nginx / 云负载均衡代替 Caddy 时，对照上表配置，并把上游指向宿主的 `127.0.0.1:3000`（web）与 `127.0.0.1:3001`（server）——compose 默认只把这两个端口绑到回环，公网直连不到。此时不要加 `--profile tls`，避免 80/443 冲突。
 
@@ -134,7 +134,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -H 'Accept: application/activity+json' 
 curl -s -o /dev/null -w '%{http_code}\n' $BASE/mcp/                   # 不能是 3xx
 ```
 
-> `/ap/actor/{username}` 是 BotKit actor 的真实路径，**不是 `/users/*`**。2026-09-21 上线验收正是漏了这一条：webfinger 返回 200、首页正常，但 actor 一律 404，联邦功能整体不可用。排障口径见 [troubleshooting.md](troubleshooting.md)。
+> `/ap/actor/{username}` 是 BotKit actor 的真实路径，**不是 `/users/*`**。2026-09-21 上线验收正是漏了这一条：webfinger 返回 200、首页正常，但 actor 一律 404，联邦功能整体不可用。排障口径见 [reverse-proxy.md](troubleshooting/reverse-proxy.md#webfinger-正常但-actor-取不到反代漏放行-ap)。
 
 ## 4. 环境变量
 
@@ -167,7 +167,7 @@ docker compose --env-file .env.production -f docker-compose.prod.yml run --rm mi
 
 `--force` 的语义是**自动批准数据丢失语句**（可能 truncate 表），首次部署无风险，后续涉及删列/改类型时先复核再落地。
 已知一次破坏性变更：合并用户库那次会 `DROP COLUMN "user".couch_db_name`（该列只存已废弃的 user-state 库名），
-但**删列前要先把老库的状态文档搬进用户库**（见 [troubleshooting](troubleshooting.md#升级到单库方案后旧的-user-state-库怎么处理)）：
+但**删列前要先把老库的状态文档搬进用户库**（见 [removed-mechanisms.md](troubleshooting/removed-mechanisms.md#升级到单库方案后旧的-user-state-库怎么处理)）：
 
 ```bash
 # 预览将要执行的语句（不要加 --force）
@@ -182,7 +182,7 @@ docker compose --env-file .env.production -f docker-compose.prod.yml run --rm mi
 
 ## 6. 运维备注
 
-- **部署目录要带 `deploy/`**：compose 会挂载 `deploy/couchdb-proxy-auth.ini` 到 CouchDB 的 `local.d/`（缺了它 CouchDB 不会挂载 proxy 认证 handler，`/api/couchdb/proxy/*` 全部 401，前端看不到订阅内容，见 [troubleshooting](troubleshooting.md)）。手工同步文件的部署方式（只 scp `docker-compose.prod.yml` + `.env.production`）必须连 `deploy/` 目录一起传，否则容器起不来或功能残缺。注意这个挂载**不能加 `:ro`**（entrypoint 会 chown，只读挂载会让容器无日志 exit 1），而且容器首次启动后宿主机的该文件属主会变成 `couchdb(5984)`，后续更新它要用 `sudo`。
+- **部署目录要带 `deploy/`**：compose 会挂载 `deploy/couchdb-proxy-auth.ini` 到 CouchDB 的 `local.d/`（缺了它 CouchDB 不会挂载 proxy 认证 handler，`/api/couchdb/proxy/*` 全部 401，前端看不到订阅内容，见 [couchdb.md](troubleshooting/couchdb.md)）。手工同步文件的部署方式（只 scp `docker-compose.prod.yml` + `.env.production`）必须连 `deploy/` 目录一起传，否则容器起不来或功能残缺。注意这个挂载**不能加 `:ro`**（entrypoint 会 chown，只读挂载会让容器无日志 exit 1），而且容器首次启动后宿主机的该文件属主会变成 `couchdb(5984)`，后续更新它要用 `sudo`。
 - **单副本**：抓取调度与 BotKit 轮询是进程内 `setInterval`，worker 与 API 同进程。`server` 不要 `--scale` 超过 1，否则会重复入队、重复发布 ActivityPub 活动。
 - **持久化**：`postgres-data`、`couchdb-data`、`redis-data`、`uploads-data`、`seaweedfs-data`、`caddy-data` 六个命名卷必须纳入备份。CouchDB 是数据主体（每个用户一个 `user-timeline_*` 库），别只备份 PostgreSQL；`uploads-data`（`STORAGE_DRIVER=fs`）与 `seaweedfs-data`（s3）存的是头像 / Bot 头像 / 站点 logo。
 - **日志**：compose 里统一配了 `json-file` 轮转（单文件 10MB × 3）。要集中收集就改 `x-logging` 锚点，或把 `docker logs` 接到 Loki/CloudWatch。
@@ -373,7 +373,7 @@ t0+4min   CI 构建完成
 
 `RSSFED_DEPLOY_DIR`（宿主机的 `~/rssfed/deploy`）是 doco-cd **clone 目录之外**的一份拷贝 —— 它解决的是「bind 源必须稳定」（见上面 ②），代价是**没有任何东西替我们维护它**：容器不会创建它，CI 也不会传它。
 
-而 `server` / `web` 都 `depends_on: couchdb: service_healthy`，所以 CouchDB 起不来 = **整站 502**。2026-10-11 的事故就是这么来的：仓库新增 `deploy/couchdb-replicator.ini`，宿主机没同步，Docker 把缺失的 bind 源**建成了空目录**，CouchDB 读 `local.d` 报 `{error,eisdir}` 崩溃 —— doco-cd 每 3 分钟重试都失败，整站 502 了 6 小时 44 分（详见 [troubleshooting](troubleshooting.md) 的「整站 502」）。
+而 `server` / `web` 都 `depends_on: couchdb: service_healthy`，所以 CouchDB 起不来 = **整站 502**。2026-10-11 的事故就是这么来的：仓库新增 `deploy/couchdb-replicator.ini`，宿主机没同步，Docker 把缺失的 bind 源**建成了空目录**，CouchDB 读 `local.d` 报 `{error,eisdir}` 崩溃 —— doco-cd 每 3 分钟重试都失败，整站 502 了 6 小时 44 分（详见 [deployment.md](troubleshooting/deployment.md#整站-502couchdb-反复重启日志报-erroreisdir)）。
 
 所以：**改动或新增 `deploy/*.ini` 之后，先同步到宿主机，再让它部署。**
 

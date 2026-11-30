@@ -104,4 +104,4 @@
 
 - [docker-deployment.md](docker-deployment.md)：部署步骤、镜像说明、路由规则、环境变量、数据库变更、运维备注、其他部署形态
 - [ARCHITECTURE.md](../ARCHITECTURE.md)：架构与部署章节
-- [troubleshooting.md](troubleshooting.md)：排障记录
+- [troubleshooting/](troubleshooting/)：排障记录，按领域分文件（索引见其 `README.md`）
