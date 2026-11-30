@@ -366,7 +366,7 @@
   带 matcher 的那条会被全局那条盖掉 —— 顺序与具体路径无关，全局块里的值永远最后生效。
 - **为什么难发现**：`caddy validate` 只检查语法，**不会**告诉你两条 header 在打架；
   而浏览器只会执行最后收到的那一条（多条同名 CSP 头其实会被取交集，但这里压根没发出来）。
-- **解法**：用**互补 matcher** 分发，两个 `header` 各管一段，互不重叠：
+- **解法**：用**互补 matcher** 分发，两个 `header` 各管一段，互不重叠（清单收敛见下一条）：
   ```caddyfile
   @not_pages path /api/* /mcp ... /admin/* /favicon.ico
   @nuxt_pages not path /api/* /mcp ... /admin/* /favicon.ico
@@ -506,6 +506,32 @@
 - **与防重入的关系**：两者是不同问题。防重入挡的是「两轮叠加」，并发枚举让**一轮**
   变快。即使并发之后一轮仍然超时，防重入会跳过下一轮并打 warn（见「调度重叠」一节）——
   所以这两条要一起留着。
+
+### Caddyfile 的路径清单被写三遍，已经漂移过
+
+- **现象**：没有报错。但联邦兜底路径 `/users/*`、`/inbox`、`/inbox/*` 被当成"页面"
+  套上了完整 CSP（而它们本该走非页面分支）；或者更糟 —— 某条路径既不匹配页面、
+  也不匹配接口，于是**谁都拿不到 CSP**。
+- **原因**：这份后端路径清单在文件里要被用三次：决定反代给谁（`@backend`）、
+  决定谁拿完整 CSP（`@nuxt_pages`）、以及它的补集（`@not_pages`）。
+  三处各写一遍必然漂移 —— 实际就已经漂了一处：`@backend` 比另外两处多出
+  `/users/* /inbox /inbox/*`。
+- **解法**：收敛成一个 `(backend_routes)` snippet，站点块里 `import` 一次展开，
+  三个 matcher 由它同时给出。
+- **Caddy 的三个限制**（都实测过，决定了只能这么写）：
+  1. **matcher 不能定义在全局作用域** —— 会报
+     `request matchers may not be defined globally, they must be in a site block`。
+     所以 snippet 要定义在全局（snippet 本身合法），由站点块里的 `import` 展开；
+  2. snippet **必须先定义后引用**，否则报 `File to import not found`；
+  3. `{args[0]}` 这类占位符**不会**展开成一个路径列表 —— 整串会被当成单个字面量
+     （实测 adapt 出来的 JSON 里就是一个带空格的字符串）。所以没法用"传参"复用清单。
+- **为什么不用独立文件**：`docker-compose.prod.yml` 只挂载了 `./deploy/Caddyfile`
+  这一个文件。新增 fragment 文件就要同步改 compose 挂载，而这正是之前
+  「宿主机缺文件 → CouchDB 反复崩溃 → 整站 502」那类事故的诱因
+  （见本文档「整站 502」一节）。**内联 snippet 不引入新的挂载面**，是这里的关键考量。
+- **怎么验证的**：`caddy validate` 只保证语法；行为要靠真的跑起来 ——
+  起 Caddy 容器反代真实 Nuxt，逐路径 `curl -I` 看拿到的是哪一条 CSP，
+  并确认 `/api/health` 返回 Hono 的 JSON、`/welcome` 含 `__NUXT_DATA__`。
 
 ### 中文源抓进来全是乱码（`body.toString("utf-8")`）
 

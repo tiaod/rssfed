@@ -34,6 +34,30 @@
 	# }
 }
 
+# =============================================================================
+# 后端路径清单（唯一定义处）
+#
+# 为什么做成 snippet：这份清单在文件里要被用三次 —— 决定反代给谁（@backend）、
+# 决定谁拿完整 CSP（@nuxt_pages）、以及它的补集（@not_pages）。写三遍必然漂移，
+# 而且已经漂移过：@backend 曾经比另外两处多出 /users/* /inbox /inbox/* 三条，
+# 于是那几条联邦兜底路径被当成"页面"套上了完整 CSP。
+#
+# Caddy 的两个限制决定了只能这么写（都实测过）：
+#   1. matcher 不能定义在全局作用域（会报 "request matchers may not be defined
+#      globally"），必须进站点块；
+#   2. 所以这里定义的是 snippet，由站点块里的 import 展开；
+#   3. `{args[0]}` 这种占位符**不会**被展开成一个路径列表（整串会被当成单个字面量），
+#      所以不能用"传参"的办法复用清单。
+#
+# /users/* /inbox /inbox/* 是 Fedify 的兜底路由（当前 404，见下面的说明），
+# 保留在清单里是为了将来启用时不至于又漏一条 —— 它们算后端路径，不是页面。
+# =============================================================================
+(backend_routes) {
+	@backend path /api/* /mcp /mcp/* /.well-known/* /nodeinfo/* /ap/* /@* /users/* /inbox /inbox/* /admin/* /favicon.ico
+	@nuxt_pages not path /api/* /mcp /mcp/* /.well-known/* /nodeinfo/* /ap/* /@* /users/* /inbox /inbox/* /admin/* /favicon.ico
+	@not_pages path /api/* /mcp /mcp/* /.well-known/* /nodeinfo/* /ap/* /@* /users/* /inbox /inbox/* /admin/* /favicon.ico
+}
+
 # 站点地址 = 访问地址。PUBLIC_URL=https://rss.example.com 时自动监听 443 并申请证书，
 # 同时监听 80 做跳转；PUBLIC_URL=http://localhost 时只监听 80（本地试跑用）。
 #
@@ -110,10 +134,9 @@
 	# 两条 CSP 必须用**互补 matcher**（page / not page），不能靠「全局 + 覆盖」：
 	# Caddy 对同一响应头是覆盖语义，全局那条会把这条盖掉（实测）。
 	#
-	# 后端路径清单写两遍（一正一反）是 Caddy 的语法限制（没有「否定另一 matcher」的写法）；
-	# 两份必须严格互补，且与下面 @backend 的清单保持一致 —— 改一处要同步另外两处。
-	@not_pages path /api/* /mcp /mcp/* /.well-known/* /nodeinfo/* /ap/* /@* /admin/* /favicon.ico
-	@nuxt_pages not path /api/* /mcp /mcp/* /.well-known/* /nodeinfo/* /ap/* /@* /admin/* /favicon.ico
+	# 后端路径清单在文件顶部的 (backend_routes) snippet 里定义，这里 import 展开 ——
+	# @backend / @nuxt_pages / @not_pages 三个 matcher 由它一次给出，不再各写一遍。
+	import backend_routes
 
 	# 页面：完整策略（已含 frame-ancestors）
 	header @nuxt_pages Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self'; frame-src https:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
@@ -174,7 +197,7 @@
 
 	# /favicon.ico 走后端动态生成（内容取自站点设置，见 hono-server 的 routes/favicon.ts），
 	# Nuxt 下没有这条路由，不转发会 404。
-	@backend path /api/* /mcp /mcp/* /.well-known/* /nodeinfo/* /ap/* /@* /users/* /inbox /inbox/* /admin/* /favicon.ico
+	# @backend 的定义在顶部 snippet 里（与 CSP 用的清单同源）。
 	reverse_proxy @backend server:3001
 
 	# ── 其余全部交给 Nuxt SSR ───────────────────────────────────────────────
