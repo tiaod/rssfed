@@ -145,10 +145,16 @@ export async function runFetchJob(job: Job<FetchJobData>): Promise<{
       nextCheckAt: nextCheckAtFrom(result.serverPacingMs ?? null, startedAt.getTime())?.toISOString() ?? null,
     })
 
-    if (result.newEntries > 0 || result.trimmed > 0) {
+    if (result.newEntries > 0 || result.trimmed > 0 || result.revisedEntries > 0) {
+      // revisedEntries 是"已存在条目被源站改过"的条数。当前**只统计不写回** ——
+      // 它回答的是「该不该实现条目更新」这个经验问题，而不是功能本身。
+      // 攒够数据后（看这个数字在真实源里出现的频率）再决定要不要写回、
+      // 以及是否只对「发布时间在 N 小时内」的条目生效。
       console.log(
         `[Fetch] ${owner.kind}=${owner.id} 源=${feedId} 新增=${result.newEntries} `
-        + `裁剪=${result.trimmed}${result.networkFetch ? "" : "（缓存命中）"}`,
+        + `裁剪=${result.trimmed}`
+        + (result.revisedEntries > 0 ? ` 源站已修订=${result.revisedEntries}` : "")
+        + `${result.networkFetch ? "" : "（缓存命中）"}`,
       )
     }
 

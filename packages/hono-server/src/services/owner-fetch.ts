@@ -78,6 +78,13 @@ export interface FetchOwnerFeedResult {
   newEntries: number
   /** 本次裁掉的条目数 */
   trimmed: number
+  /**
+   * 本次发现「已存在条目在源站被修订了」的条数（**只检测、不写回**）。
+   *
+   * 用途是给出「该不该实现条目更新」的证据，而不是功能本身。
+   * 行为见下面的 revisionSkipped 说明。
+   */
+  revisedEntries: number
   /** 本次是否真的发了网络请求（false = 命中缓存） */
   networkFetch: boolean
   /**
@@ -207,6 +214,77 @@ async function updateFeedDoc(
   return { iconCached: false, displayChanged }
 }
 
+
+/**
+ * 数一数「已存在的条目里有几条在源站被改过」。
+ *
+ * ## 为什么用长度 + 哈希而不是直接比字符串
+ *
+ * 正文可能几十 KB，`content` 与 `summary` 各比一次就是几百 KB 的内存驻留；
+ * 而这里只需要回答「变没变」。同一份内容长度与 sha1 同时相同即视为未变，
+ * 代价是每个条目算一次哈希（毫秒级），换来不必把整份正文留着。
+ *
+ * ## 为什么必须 include_docs 全取
+ *
+ * CouchDB 的 `POST /_all_docs` **不支持 `fields` 投影**（那是 `_view` 的能力），
+ * 所以要比内容就只能把整份文档取回来。这也是为什么这里把 chunk 控制在 500：
+ * 一次 500 份带正文的文档进内存，在 2G 的机器上仍可接受；再大就要考虑
+ * 分批或改用 `_view` 只取需要的字段（但那要额外的设计文档，当前不值得）。
+ *
+ * ## 为什么不写回
+ *
+ * 见调用点的说明：先拿数据，再决定要不要开这个功能。
+ *
+ * @param present 已确认存在的 entryId 集合（来自 partitionByExistence）
+ */
+async function countRevisedEntries(
+  scope: DocumentScope<unknown>,
+  candidates: EntryCandidate[],
+  present: Set<string>,
+): Promise<number> {
+  const targets = candidates.filter((c) => present.has(c.entryId))
+  if (targets.length === 0) return 0
+
+  let revised = 0
+  for (let i = 0; i < targets.length; i += EXISTENCE_CHECK_CHUNK) {
+    const chunk = targets.slice(i, i + EXISTENCE_CHECK_CHUNK)
+    const res = await scope.fetch({
+      keys: chunk.map((c) => c.entryId),
+      include_docs: true,
+    } as never) as { rows?: Array<{ key?: string, id?: string, doc?: { content?: string, description?: string } }> }
+
+    const stored = new Map<string, { content?: string, description?: string }>()
+    for (const row of res.rows ?? []) {
+      const id = row.key ?? row.id
+      if (id && row.doc) stored.set(id, row.doc)
+    }
+
+    for (const c of chunk) {
+      const old = stored.get(c.entryId)
+      if (!old) continue
+      // 与 buildEntry 的取值口径保持一致：content 回退 contentSnippet，description 回退 summary/contentSnippet
+      const nextContent = c.item.content ?? c.item.contentSnippet ?? ""
+      const nextDescription = c.item.summary ?? c.item.contentSnippet ?? ""
+      if (fingerprint(old.content) !== fingerprint(nextContent)
+        || fingerprint(old.description) !== fingerprint(nextDescription)) {
+        revised += 1
+      }
+    }
+  }
+  return revised
+}
+
+/**
+ * 内容指纹：指纹相同即视为未变（见 countRevisedEntries 的说明）。
+ *
+ * 导出是为了直接测：它是「判断条目有没有被修订」的唯一判据，错在这里会让统计
+ * 全部失真 —— 而统计正是这一版唯一的目的。
+ */
+export function fingerprint(text: string | undefined | null): string {
+  const value = text ?? ""
+  return `${value.length}:${crypto.createHash("sha1").update(value).digest("hex")}`
+}
+
 /**
  * 抓取并写入一个 owner 的一个源。
  *
@@ -218,7 +296,7 @@ export async function fetchOwnerFeed(input: FetchOwnerFeedInput): Promise<FetchO
   const { owner, url, feedId } = input
 
   if (input.paused) {
-    return { owner, feedId, skipped: "paused", newEntries: 0, trimmed: 0, networkFetch: false, elapsedMs: 0 }
+    return { owner, feedId, skipped: "paused", newEntries: 0, trimmed: 0, revisedEntries: 0, networkFetch: false, elapsedMs: 0 }
   }
 
   const store = await resolveOwnerStore(owner)
@@ -245,6 +323,21 @@ export async function fetchOwnerFeed(input: FetchOwnerFeedInput): Promise<FetchO
     candidates.push({ item, guid, entryId })
   }
   const { present, tombstoned } = await partitionByExistence(store.scope, candidates)
+
+  // ③' 已存在条目是否被源站修订过（**只统计，不写回**）。
+  //
+  // 为什么只统计：Miniflux 默认会更新已存在条目（`IgnoreEntryUpdates` 可关），
+  // 而这里写一次即定稿 —— 于是「先发摘要、几分钟后补全文」的源永远停在摘要。
+  // 但反过来「每轮全量 diff 所有条目」是真金白银的写放大（每个源每轮要多读 N 份
+  // 文档 + 可能重写），而收益取决于修订到底有多常见 —— 那是个**经验问题**，
+  // 不该靠推测决定。所以先只把数字报出来（worker 打日志），等有真实数据再决定
+  // 要不要开启写回，以及是否只对「发布时间在 N 小时内」的条目开启。
+  //
+  // 实现上按 entryId 取最小字段集比对，避免把整份 content 拉进内存比较两次：
+  // 只比 content/summary 的**长度与哈希**（同一份内容长度与哈希同时相同才算没变）。
+  const revisedEntries = present.size > 0
+    ? await countRevisedEntries(store.scope, candidates, present)
+    : 0
 
   const newEntries: EntryDoc[] = []
   for (const { item, guid, entryId } of candidates) {
@@ -282,6 +375,7 @@ export async function fetchOwnerFeed(input: FetchOwnerFeedInput): Promise<FetchO
     ...(notModified ? { notModified: true } : {}),
     newEntries: newEntries.length,
     trimmed,
+    revisedEntries,
     networkFetch: !fetched.fromCache,
     ...(serverPacingMs !== undefined ? { serverPacingMs } : {}),
     elapsedMs: Date.now() - startedAt,
