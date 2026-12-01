@@ -5,10 +5,11 @@ import { flushPromises, mount } from '@vue/test-utils'
 /**
  * 设置弹窗 →「数据」分区：同步日志的展开时机。
  *
- * 这里要钉住两件事：
- *   1. 默认折叠 —— 日志是调试面板，不该每次打开设置都多打一个接口；
- *   2. 时间线侧栏点了「查看同步日志」时（意图标记为真）挂载即展开并拉一次 ——
- *      用户点的是「看日志」，不是「打开设置后自己往下找」。
+ * 这里要钉住的只有一件事：**默认折叠** —— 日志是调试面板，不该每次打开设置都为了它多打一个接口。
+ *
+ * 曾经还有一条「时间线侧栏点了『查看同步日志』→ 挂载即展开」的用例：那个深链入口已经拆掉了，
+ * 时间线右栏的失败源改去订阅管理（见 TimelineSidebar.test.ts 与 utils/subscriptionFilter）。
+ * 现在这一块是纯粹的「想看的自己展开」，因此挂载一律不请求。
  *
  * 注意：本组件用到的 composable 都是 Nuxt 自动导入（源码里没有 import 语句），
  * `vi.mock` 拦不到，只能挂全局桩 —— 与项目里其它组件测试同一套做法。
@@ -19,14 +20,7 @@ const H = vi.hoisted(() => ({
   loadMore: vi.fn(),
   clear: vi.fn(),
   loadBackgroundSync: vi.fn(async () => {}),
-  clearBackgroundSync: vi.fn(),
-  consumeTimelineLogIntent: vi.fn()
-}))
-
-// 组件里显式 import 的模块用 vi.mock 替换（useSettingsModal / useStorageEstimate /
-// useLocalDbCleanup 都是显式 import 的）
-vi.mock('~/composables/useSettingsModal', () => ({
-  useSettingsModal: () => ({ consumeTimelineLogIntent: H.consumeTimelineLogIntent })
+  clearBackgroundSync: vi.fn()
 }))
 
 vi.mock('~/composables/useStorageEstimate', async () => {
@@ -115,64 +109,45 @@ async function mountSection() {
 beforeEach(() => {
   H.load.mockReset().mockResolvedValue(undefined)
   H.loadBackgroundSync.mockReset().mockResolvedValue(undefined)
-  H.consumeTimelineLogIntent.mockReset()
 })
 
 describe('SettingsDataSection（设置 → 数据）', () => {
-  it('没有「展开日志」的意图：默认折叠，挂载时不请求', async () => {
-    H.consumeTimelineLogIntent.mockReturnValue(false)
-    await mountSection()
+  it('同步日志默认折叠，挂载时不请求', async () => {
+    const wrapper = await mountSection()
 
+    // 折叠态的标志：只有那个「查看」按钮，没有「刷新 / 清空」这一排
     expect(H.load).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('同步日志')
   })
 
-  it('带「展开日志」的意图挂载：直接展开并拉一次', async () => {
-    H.consumeTimelineLogIntent.mockReturnValue(true)
+  it('点「查看」才拉一次服务端日志', async () => {
     const wrapper = await mountSection()
+
+    const viewButton = wrapper.findAll('button').find(b => b.text() === '查看')
+    expect(viewButton).toBeDefined()
+    await viewButton!.trigger('click')
+    await flushPromises()
 
     expect(H.load).toHaveBeenCalledTimes(1)
     // 展开后才有「刷新 / 清空」这一排操作
     expect(wrapper.text()).toContain('刷新')
-  })
-
-  it('意图是一次性的：每次挂载都消费一次，不残留到下次打开', async () => {
-    H.consumeTimelineLogIntent.mockReturnValue(true)
-    await mountSection()
-    expect(H.consumeTimelineLogIntent).toHaveBeenCalledTimes(1)
-
-    H.consumeTimelineLogIntent.mockReturnValue(false)
-    H.load.mockClear()
-    const second = await mountSection()
-    expect(H.consumeTimelineLogIntent).toHaveBeenCalledTimes(2)
-    expect(H.load).not.toHaveBeenCalled()
-    expect(second.text()).not.toContain('刷新')
   })
 })
 
 /**
  * 后台同步面板（本机 IndexedDB 日志）。
  *
- * 与上面的服务端日志面板是两块独立面板，各自的折叠状态互不影响：
- * 「查看同步日志」的意图只该展开服务端那份，不该顺手把本机那份也拉一遍。
+ * 与服务端日志面板是两块独立面板，各自的折叠状态互不影响：点开其中一块不该顺手把另一块
+ * 也拉一遍 —— 两份日志查的是完全不同的两种「同步」。
  */
 describe('SettingsDataSection → 后台同步面板', () => {
   it('默认折叠，且挂载时不读本地日志', async () => {
-    H.consumeTimelineLogIntent.mockReturnValue(false)
     await mountSection()
 
     expect(H.loadBackgroundSync).not.toHaveBeenCalled()
   })
 
-  it('「查看同步日志」的意图不会连带展开后台同步面板', async () => {
-    H.consumeTimelineLogIntent.mockReturnValue(true)
-    await mountSection()
-
-    expect(H.load).toHaveBeenCalledTimes(1)
-    expect(H.loadBackgroundSync).not.toHaveBeenCalled()
-  })
-
-  it('点「查看」才读一次本地日志', async () => {
-    H.consumeTimelineLogIntent.mockReturnValue(false)
+  it('点开后只读本地那份，不连带服务端日志', async () => {
     const wrapper = await mountSection()
 
     // 两个面板各有一个「查看」，后台同步那个是第二个
@@ -183,5 +158,6 @@ describe('SettingsDataSection → 后台同步面板', () => {
     await flushPromises()
 
     expect(H.loadBackgroundSync).toHaveBeenCalledTimes(1)
+    expect(H.load).not.toHaveBeenCalled()
   })
 })

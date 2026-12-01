@@ -11,7 +11,6 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useStorageEstimate, formatBytes } from '~/composables/useStorageEstimate'
 import { useLocalDbCleanup } from '~/composables/useLocalDbCleanup'
-import { useSettingsModal } from '~/composables/useSettingsModal'
 import {
   formatSince,
   formatTimelineEventData,
@@ -30,7 +29,6 @@ import {
 const userStore = useUserStore()
 const toast = useToast()
 const pouch = usePouchDb()
-const { consumeTimelineLogIntent } = useSettingsModal()
 
 /**
  * 本地存储占用：只有 StorageManager 能给出真实占用（PouchDB 的 db.info()
@@ -195,8 +193,6 @@ async function openTimelineLog(): Promise<void> {
 
 onMounted(() => {
   void storageEstimate.refresh()
-  // 时间线侧栏的「查看同步日志」：打开设置时直接落到这块面板上
-  if (consumeTimelineLogIntent()) void openTimelineLog()
 })
 </script>
 

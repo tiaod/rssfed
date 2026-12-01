@@ -7,7 +7,7 @@ import SettingsModal from '../../components/settings/SettingsModal.vue'
  *
  * 钉住三件事：
  *   1. 窄屏先给「分区列表」，点一行才进详情，详情页左上角有返回键回到列表；
- *   2. 深链入口（open('data') / openSyncLog）不能停在列表上 —— 用户点的是「看日志」；
+ *   2. 带分区的深链入口不能停在列表上 —— 用户点的就是那一块；
  *   3. 订阅管理不是分区：点击先关弹窗再跳转，否则跳页后设置还盖在上面。
  */
 
@@ -36,9 +36,7 @@ vi.mock('~/composables/useSettingsModal', async () => {
       section: ref(H.section.value),
       pane: ref(H.pane.value),
       open: vi.fn(),
-      close: H.close,
-      openSyncLog: vi.fn(),
-      consumeTimelineLogIntent: vi.fn()
+      close: H.close
     })
   }
 })

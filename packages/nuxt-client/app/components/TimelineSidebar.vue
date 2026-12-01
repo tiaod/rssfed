@@ -11,8 +11,19 @@
  * 只存在于宽屏（xl 以上）：窄窗口里连内容列右侧的留白都不存在，强行塞进来会把正文挤到
  * 左边还挤不满。窄屏用页面顶部的动作区和左下角的同步指示器就够了（同一份数据，紧凑版）。
  *
- * 这一栏**不参与滚动**：它是「页面上一直看得见的一块」，随列表滚走的话用户永远得往下翻
- * 才能看到上次同步是什么时候。所以它自己 `sticky`，列表在左边独立滚。
+ * 这一栏**不参与页面滚动**：它是「页面上一直看得见的一块」，随列表滚走的话用户永远得往下翻
+ * 才能看到上次同步是什么时候。所以它自己滚（`overflow-y-auto`），列表在左边独立滚。
+ *
+ * **卡片自己不收缩**（`[&>*]:shrink-0`，见模板）：这是栏内滚动的关键，不是排版洁癖。
+ * 这一栏是 `flex-col`，卡片默认 `flex-shrink: 1` —— 窗口一矮（笔记本 768px 高、
+ * 浏览器开两个工具栏，或者往栏里再加一张卡），浏览器会先把两张卡**压得比内容还矮**，
+ * 而不是让它们溢出：于是卡片里的文字被裁掉一截，而 `scrollHeight` 恰好等于 `clientHeight`，
+ * 滚动条根本不出现。用户看到的是一张「已经到底了」的卡，实际上是内容被压没了。
+ * 给卡片钉住自然高度后，溢出的是这一栏，`overflow-y-auto` 才真的滚起来。
+ *
+ * 也**不给卡片写死高度**：卡片内容是「有几个失败源」这种会变长的东西，写死高度等于把
+ * 卡片内部变成第二个滚动区，而栏本身还在滚 —— 两个嵌套滚动条比一个长栏更难用。
+ * 后面加新卡片只要放进这个栏，它自动跟着同一条规则走（`[&>*]` 对子元素生效）。
  *
  * 为什么不做成可拖动 / 可折叠的第三栏（像 EntryReaderPane 那样）：那样要动布局、并处理与
  * 阅读栏抢同一个位置的问题；这里只是面板内的一块常驻区域，宽度固定就够用。
@@ -22,7 +33,6 @@
  */
 import { computed } from 'vue'
 import { useTimelineSidebar } from '~/composables/useTimelineSidebar'
-import { useSettingsModal } from '~/composables/useSettingsModal'
 
 const {
   syncState,
@@ -55,10 +65,24 @@ async function refresh() {
 }
 
 /**
- * 「查看同步日志」不再跳到 /profile?tab=1：它在原地打开设置弹窗的「数据」分区，
- * 并直接展开同步日志面板（意图见 useSettingsModal 的 wantTimelineLog）。
+ * 「有源抓取失败」的出口去订阅管理，并且**直接落在「错误」筛选上**。
+ *
+ * 曾经这里是「查看同步日志」（原地打开设置弹窗 → 数据分区）：那份流水回答的是「服务端
+ * 每一轮干了什么」，而用户在这张卡上看到的是一份**按源列出**的失败名单 —— 他想知道的是
+ * 「这几个源到底怎么了、该怎么救」，那是订阅管理里每条订阅的错误详情与建议负责的事，
+ * 日志里根本没有。名单也放不下：卡里最多列三个，剩下的是订阅管理那整页的事。
+ *
+ * 地址带 `?status=error`：不带就落在一百多条订阅的「全部」上，等于让用户自己再找一遍。
  */
-const { openSyncLog } = useSettingsModal()
+const PROBLEM_SOURCES_HREF = '/subscriptions?status=error'
+
+/**
+ * 失败源总数（卡里只列得下前三个，「另有 N 个」也只在超过时才出现）。
+ *
+ * 用在出口文案上：`查看 11 个失败源`。数字本身就是去那边的理由 ——
+ * 用户得知道订阅管理里等着他的是 11 条，而不是点进去再数一遍。
+ */
+const problemCount = computed(() => problemSources.value.items.length + problemSources.value.more)
 
 /**
  * 状态点配色：失败 / 存储故障一眼要能看出来，其余用中性色。
@@ -82,8 +106,14 @@ const dotClass = computed(() => {
 </script>
 
 <template>
+  <!--
+    栏内滚动见头注释：`[&>*]:shrink-0` 是让卡片保持自然高度、由这一栏溢出去滚；
+    少了它，矮窗口下卡片会被 flex 压扁、内容裁掉且滚动条不出现。
+    滚动条槽位用 `scrollbar-gutter: stable` 预留：加进来的一栏会让内容区窄 8px，
+    不加的话每次卡片内容变长（多出「另有 N 个」）整列文字会左右跳一下。
+  -->
   <aside
-    class="hidden w-80 shrink-0 flex-col gap-4 overflow-y-auto py-6 pe-6 ps-2 xl:flex"
+    class="hidden w-80 shrink-0 flex-col gap-4 overflow-y-auto py-6 pe-6 ps-2 [scrollbar-gutter:stable] [&>*]:shrink-0 xl:flex"
     aria-label="时间线侧栏"
   >
     <!-- 同步健康 -->
@@ -189,15 +219,19 @@ const dotClass = computed(() => {
         >
           另有 {{ problemSources.more }} 个
         </p>
+        <!--
+          出口是一个真链接（to 走 ULink → NuxtLink），不是 @click 里调 navigateTo：
+          这样可以中键 / 新标签页打开，读屏与状态栏也能读到目标地址。
+        -->
         <UButton
+          :to="PROBLEM_SOURCES_HREF"
           variant="link"
           color="neutral"
           size="xs"
           trailing-icon="i-lucide-arrow-right"
           class="mt-1 px-0"
-          @click="openSyncLog"
         >
-          查看同步日志
+          查看 {{ problemCount }} 个失败源
         </UButton>
       </div>
     </UCard>

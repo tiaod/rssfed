@@ -6,9 +6,8 @@ import { SETTINGS_SECTIONS, useSettingsModal } from '../../composables/useSettin
 /**
  * 设置弹窗的状态层。
  *
- * 要盯的是三件事：入口打开时落在哪个分区、关掉再打开不会记住上一次的分区（
- * 否则从「查看同步日志」进过一次后，之后每次点「设置」都落到「数据」）、
- * 以及「直接展开同步日志」这个一次性意图只被消费一次。
+ * 要盯的是两件事：入口打开时落在哪个分区、关掉再打开不会记住上一次的分区
+ * （否则从某个深链进过一次后，之后每次点「设置」都落到同一处）。
  */
 
 // 复刻 Nuxt auto-import：useState 按 key 全局单例（同一 key 必须拿到同一个 ref）
@@ -55,23 +54,14 @@ describe('useSettingsModal', () => {
     expect(modal.section.value).toBe('general')
   })
 
-  it('openSyncLog() 直接落到数据分区，并留下「展开同步日志」的意图', () => {
+  it('close() 之后再 open() 不会记住上一次的分区', () => {
     const modal = useSettingsModal()
-    modal.openSyncLog()
 
-    expect(modal.isOpen.value).toBe(true)
-    expect(modal.section.value).toBe('data')
-    // 深链不能停在列表上，否则用户点了「看日志」还要再点一次「数据」
-    expect(modal.pane.value).toBe('section')
-    expect(modal.consumeTimelineLogIntent()).toBe(true)
-    // 意图是一次性的：数据分区消费掉之后，下次普通打开不该又自动展开
-    expect(modal.consumeTimelineLogIntent()).toBe(false)
-  })
-
-  it('普通 open() 不带同步日志意图', () => {
-    const modal = useSettingsModal()
     modal.open('data')
+    modal.close()
+    modal.open()
 
-    expect(modal.consumeTimelineLogIntent()).toBe(false)
+    // 记住的话，用户点「设置」会莫名其妙落到「数据」上
+    expect(modal.section.value).toBe('general')
   })
 })

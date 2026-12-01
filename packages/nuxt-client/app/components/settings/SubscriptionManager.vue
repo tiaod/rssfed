@@ -1,10 +1,12 @@
 <script setup lang="ts">
+import { computed, onMounted, ref, watch } from 'vue'
 import type { FeedSubscriptionItem, FeedStatus } from '~/types/rss'
 import type { DropdownMenuItem } from '@nuxt/ui'
 import SubscriptionItem from '~/components/settings/SubscriptionItem.vue'
 import EditSubscriptionModal from '~/components/settings/EditSubscriptionModal.vue'
 import OpmlImportModal from '~/components/settings/OpmlImportModal.vue'
 import { LIST_VIEWS, LIST_VIEW_META, type ListView } from '~/utils/listViews'
+import { parseStatusFilter, type SubscriptionStatusFilter } from '~/utils/subscriptionFilter'
 import { botHandle } from '~/utils/botHandle'
 
 const api = useApi()
@@ -18,7 +20,38 @@ const loading = ref(true)
 const error = ref<string | null>(null)
 
 // ── 筛选 / 搜索 ──
-const statusFilter = ref<'all' | FeedStatus>('all')
+
+/**
+ * 状态筛选的初值读地址栏 `?status=`。
+ *
+ * 时间线右栏的「有源抓取失败 → 查看」会把用户送到 `/subscriptions?status=error`：
+ * 那份名单最多只列三个源，用户来这里就是要看**完整的那几个**，落在「全部」上等于让他
+ * 在几百条里自己找。用户随后点筛选标签时同步改地址（见 watch），刷新 / 分享出去都还能落到同一屏。
+ */
+const route = useRoute()
+const router = useRouter()
+const statusFilter = ref<SubscriptionStatusFilter>(parseStatusFilter(route.query.status))
+
+/**
+ * 筛选变化写回地址栏，用 replace 而不是 push：
+ * 连点几个筛选标签不应该在历史栈里留一串记录，浏览器返回键要回到**进入这一页之前的**地方。
+ *
+ * 只在「真的变了」时写：SSR 首帧与路由同步会把同一个值再走一遍，无脑写会来回触发导航。
+ */
+watch(statusFilter, (value) => {
+  const next = value === 'all' ? undefined : value
+  if (parseStatusFilter(route.query.status) === (next ?? 'all')) return
+  void router.replace({
+    query: { ...route.query, status: next }
+  })
+})
+
+// 反向：从别处（如时间线侧栏）带着新状态再进来时，页内筛选跟着走（同页 query 变化不重新挂载）
+watch(() => route.query.status, (raw) => {
+  const next = parseStatusFilter(raw)
+  if (statusFilter.value !== next) statusFilter.value = next
+})
+
 const keyword = ref('')
 
 // ── 分组视图 ──
