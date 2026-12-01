@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import type { FeedSubscriptionItem, FeedStatus } from '~/types/rss'
+import type { FeedSubscriptionItem, FeedStatus, FetchErrorFacts } from '~/types/rss'
 import type { DropdownMenuItem } from '@nuxt/ui'
 import SubscriptionItem from '~/components/settings/SubscriptionItem.vue'
 import EditSubscriptionModal from '~/components/settings/EditSubscriptionModal.vue'
@@ -187,7 +187,19 @@ async function load() {
     const localSubs = await pouch.listSubscriptions()
     groupViews.value = await pouch.listGroupViews()
 
-    type RemoteStatus = { status: FeedStatus, errorMessage?: string, lastFetchedAt?: string, feedUrl?: string }
+    /**
+     * 从服务端订阅列表带回来的抓取状态。
+     *
+     * 用 `FetchErrorFacts & {...}` 而不是手抄一份字段表：`applyStatuses` 是手工重建
+     * 对象的，漏一个字段不会有类型错误（源对象类型更宽），只会表现为
+     * 「界面上看不出是什么问题」—— 曾经就漏过一个字段，卡片全退化成通用的「抓取失败」。
+     * 绑到同一个类型上，以后加字段时这里会跟着报错提醒。
+     */
+    type RemoteStatus = FetchErrorFacts & {
+      status: FeedStatus
+      lastFetchedAt?: string
+      feedUrl?: string
+    }
     const applyStatuses = (statusMap: Map<string, RemoteStatus>) => {
       subscriptions.value = localSubs.map((sub) => {
         const st = statusMap.get(sub.id)
@@ -200,7 +212,15 @@ async function load() {
           category: sub.category,
           createdAt: sub.createdAt,
           status: st?.status ?? 'active',
+          // 失败事实整体透传（原文 + 结构化字段），分类与文案由卡片自己决定
           errorMessage: st?.errorMessage,
+          errorStatus: st?.errorStatus,
+          errorCode: st?.errorCode,
+          errorName: st?.errorName,
+          errorStoppedReason: st?.errorStoppedReason,
+          errorHistory: st?.errorHistory,
+          errorStreak: st?.errorStreak,
+          lastErrorAt: st?.lastErrorAt,
           lastFetchedAt: st?.lastFetchedAt,
           view: sub.view,
           feedUrl: st?.feedUrl
@@ -220,6 +240,13 @@ async function load() {
         statusMap.set(r.feedId, {
           status: r.status,
           errorMessage: r.errorMessage,
+          errorStatus: r.errorStatus,
+          errorCode: r.errorCode,
+          errorName: r.errorName,
+          errorStoppedReason: r.errorStoppedReason,
+          errorHistory: r.errorHistory,
+          errorStreak: r.errorStreak,
+          lastErrorAt: r.lastErrorAt,
           lastFetchedAt: r.lastFetchedAt,
           // 订阅源地址：feed 是抓取地址；bot 没有 RSS 地址，显示联邦地址 @用户名@域名
           feedUrl: r.feedUrl ?? (r.preferredUsername ? botHandle(r.preferredUsername, apiBaseUrl) : undefined)
@@ -256,6 +283,76 @@ async function confirmRemove() {
 function onEdited() {
   editingItem.value = null
   load()
+}
+
+// ── 立即重试抓取 ──
+
+/**
+ * 正在重试的订阅（按 feedId）：按钮转圈 + 防连点。
+ *
+ * 用 Set 而不是单个 id：用户可能连着点好几个出错源，一个 loading 变量会互相覆盖，
+ * 表现出来就是「点了 A，B 也在转」。
+ */
+const retrying = ref<Set<string>>(new Set())
+
+/**
+ * 手动触发一次重新抓取。
+ *
+ * 为什么界面上必须有这个按钮：被系统自动停止抓取的源（连续解析失败达到上限）
+ * **不会再自己重试**，服务端的错误文案里写着「点重试继续」—— 而旧版界面没有这个入口，
+ * 那句话指向的按钮并不存在，用户只能干瞪眼。
+ *
+ * 服务端的 /refetch 会一并清掉失败计数与自动停止状态（见 hono-server 的 refetchFeed），
+ * 所以这一次点击是真正意义上的「再给一次机会」。
+ */
+async function retryFetch(sub: FeedSubscriptionItem) {
+  if (retrying.value.has(sub.feedId)) return
+  retrying.value.add(sub.feedId)
+  try {
+    await api.feeds.refetchSubscription(sub.feedId)
+    toast.add({
+      title: '已排队重新抓取',
+      description: `${sub.title}：抓取在后台进行，结果出来后会更新`,
+      color: 'neutral'
+    })
+    void pollUntilSettled(sub.feedId)
+  } catch (e) {
+    toast.add({ title: '重试失败', description: errorMessage(e), color: 'error' })
+    retrying.value.delete(sub.feedId)
+  }
+}
+
+/**
+ * 重试后小范围轮询，等抓取结果自己浮出来。
+ *
+ * 为什么不只等一个固定延时：抓取要排在队列里（同一 owner 的源串行），
+ * 网络慢的源可能十几秒才出结果；只刷新一次的话，用户看到的还是旧错误，
+ * 会以为「点了没反应」——这正是旧版没这个按钮时的那种体验。
+ *
+ * 为什么不一直轮询：status 变化会推到界面上，但**没有**「抓取完成」的推送事件可订阅
+ * （worker 写的是 `_local/schedule`，不参与复制到浏览器）。所以取一个有界次数：
+ * 够覆盖绝大多数源的抓取耗时，超时后把「还在跑」如实告诉用户，而不是静默放弃。
+ */
+async function pollUntilSettled(feedId: string) {
+  const POLL_TIMES = 5
+  const POLL_GAP_MS = 2000
+  try {
+    for (let i = 0; i < POLL_TIMES; i++) {
+      await new Promise(resolve => setTimeout(resolve, POLL_GAP_MS))
+      await load()
+      const current = subscriptions.value.find(s => s.feedId === feedId)
+      // 不再出错 = 抓通了，轮询到此为止
+      if (!current || current.status !== 'error') return
+    }
+    toast.add({
+      title: '抓取还没出结果',
+      description: '后台可能仍在排队，稍后下拉刷新或重新进入本页查看',
+      color: 'neutral'
+    })
+  } finally {
+    // 轮询结束才放开按钮：中途放开会让用户以为"没反应"而重复点
+    retrying.value.delete(feedId)
+  }
 }
 
 /**
@@ -303,6 +400,11 @@ onMounted(load)
       <!-- 工具栏：状态筛选 + 搜索 + 分组切换 -->
       <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div class="flex items-center gap-2">
+          <!--
+            状态筛选用 size="sm"（trigger 是 text-xs + px-2.5 py-1.5），不用 xs：
+            xs 的 py-1 让胶囊高度只有 24px 左右，与右侧的搜索框（h-8）和按钮不在一条线上，
+            点起来也太窄。数字徽标由 app.config.ts 统一抬到 >=11px。
+          -->
           <UTabs
             v-model="statusFilter"
             :items="statusFilters"
@@ -313,14 +415,15 @@ onMounted(load)
             :icon="grouped ? 'i-lucide-folder-tree' : 'i-lucide-list'"
             :color="grouped ? 'primary' : 'neutral'"
             :variant="grouped ? 'soft' : 'ghost'"
-            size="xs"
+            size="sm"
             :aria-label="grouped ? '分组视图' : '平铺视图'"
+            :title="grouped ? '切换为平铺视图' : '切换为分组视图'"
             @click="grouped = !grouped"
           />
           <UButton
             color="neutral"
             variant="soft"
-            size="xs"
+            size="sm"
             icon="i-lucide-file-up"
             aria-label="导入 OPML"
             @click="importOpen = true"
@@ -389,7 +492,7 @@ onMounted(load)
                 :label="String(group.items.length)"
                 color="neutral"
                 variant="subtle"
-                size="xs"
+                size="sm"
               />
               <!-- 已配置默认视图时给个提示，否则要展开菜单才知道 -->
               <UBadge
@@ -398,7 +501,7 @@ onMounted(load)
                 :icon="LIST_VIEW_META[groupViews[group.name]!].icon"
                 color="primary"
                 variant="subtle"
-                size="xs"
+                size="sm"
               />
             </button>
 
@@ -430,8 +533,10 @@ onMounted(load)
               v-for="sub in group.items"
               :key="sub.feedId"
               :subscription="sub"
+              :retrying="retrying.has(sub.feedId)"
               @remove="pendingRemove = sub"
               @edit="openEdit(sub)"
+              @retry="retryFetch(sub)"
             />
           </TransitionGroup>
         </div>
@@ -448,8 +553,10 @@ onMounted(load)
           v-for="sub in filtered"
           :key="sub.feedId"
           :subscription="sub"
+          :retrying="retrying.has(sub.feedId)"
           @remove="pendingRemove = sub"
           @edit="openEdit(sub)"
+          @retry="retryFetch(sub)"
         />
       </TransitionGroup>
     </template>

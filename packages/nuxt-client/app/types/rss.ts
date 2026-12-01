@@ -73,8 +73,53 @@ export interface RssCategory {
 /** 订阅抓取状态：全部由注册表真实字段判定（status / errorMessage） */
 export type FeedStatus = 'active' | 'paused' | 'error'
 
+/** 连续失败期间报过的一种错误（同内容会被服务端合并成一条） */
+export interface FetchErrorHistoryItem extends FetchErrorFacts {
+  /** 这一种错误**第一次**出现的时刻（ISO） */
+  at: string
+  /** 这一种错误**最近一次**出现的时刻（ISO） */
+  lastAt: string
+  /** 这一种错误连续出现了多少次 */
+  count: number
+}
+
+/**
+ * 抓取失败信息的形状。
+ *
+ * 服务端只下发**事实**（原始错误 + 几个结构化字段），分类与「该怎么办」都在前端
+ * （见 utils/fetchErrorHint.ts）。这样任何没被覆盖的错误，原文仍能一字不改地摆给用户。
+ */
+export interface FetchErrorFacts {
+  /** 抓取时捕获的**原始**异常文本，服务端未翻译 */
+  errorMessage?: string
+  /** HTTP 状态码（源站答复过才有） */
+  errorStatus?: number
+  /** errno code（`ETIMEDOUT` / `ENOTFOUND` / `ESSRFBLOCKED` …） */
+  errorCode?: string
+  /** 异常类名（`FeedParseError` / `HttpStatusError` / `Error`） */
+  errorName?: string
+  /**
+   * 被系统**自动停止抓取**的原因（服务端结论，如「连续 3 次无法解析成订阅源」）。
+   *
+   * 注意它与 `errorMessage` 语义不同：后者是「这一次抓取得了什么错」，
+   * 这个是「我们为什么决定不再试」。有它意味着不会再自动重试了。
+   */
+  errorStoppedReason?: string
+  /** 连续失败次数：区分「偶发一次」与「已经连续 60 次」 */
+  errorStreak?: number
+  /** 最近一次失败的时刻（ISO） */
+  lastErrorAt?: string
+  /**
+   * 连续失败期间报过的**不同错误**（旧 → 新，最多 5 种）。
+   *
+   * `errorMessage` 只描述最后一次；历史回答的是「这段时间错误变过没有」。
+   * 一个源先 502 后 ETIMEDOUT 时，只看最后一条会掩盖前一个问题。
+   */
+  errorHistory?: FetchErrorHistoryItem[]
+}
+
 /** 订阅管理列表项：订阅信息 + 该用户自己的抓取状态（来自 _local/schedule） */
-export interface FeedSubscriptionItem {
+export interface FeedSubscriptionItem extends FetchErrorFacts {
   feedId: string
   title: string
   siteUrl?: string
@@ -83,7 +128,6 @@ export interface FeedSubscriptionItem {
   category?: string
   createdAt: string
   status: FeedStatus
-  errorMessage?: string
   lastFetchedAt?: string
   /** 最后抓到新条目的时间：前端据此只同步「上次同步后有过新内容」的源 */
   lastNewEntryAt?: string
