@@ -342,6 +342,16 @@ export async function refetchFeed(userId: string, feedId: string): Promise<boole
     fetchingStoppedAt: null,
     fetchingStoppedReason: null,
     parseFailStreak: 0,
+    // 上次失败的原因也要一起清掉。不清的话，「重试」之后状态变回 active、计数归零，
+    // 但 `lastErrorMessage` 还挂着上一轮的原文 —— 界面会一边显示「活跃」一边显示错误，
+    // 而侧边栏（按 errorMessage 是否存在判断「有源出问题」）会一直报「有源抓取失败」。
+    // 新结果由 worker 这一轮抓完自己写回。
+    lastErrorAt: null,
+    lastErrorMessage: null,
+    lastErrorStatus: null,
+    lastErrorCode: null,
+    lastErrorName: null,
+    errorHistory: null,
     // 上一轮的时间窗也一并清掉：手动刷新不该被系统写下的 nextCheckAt 挡住
     nextCheckAt: null,
   })
@@ -400,12 +410,52 @@ export async function listSubscriptionsForUser(userId: string) {
         category: doc.category,
         createdAt: doc.createdAt,
         status,
+        /**
+         * 失败**事实**，一律原样下发，服务端不做翻译。
+         *
+         * 这组字段的形状是刻意的：`errorMessage` 是抓取时捕获的原始异常文本，
+         * `errorStatus` / `errorCode` / `errorName` 是结构化事实。分类与「该怎么办」
+         * 全部由前端决定（见 nuxt-client 的 utils/fetchErrorHint.ts）——
+         * 放在服务端会让前端拿不到真正的原文，且改一句措辞要重发后端。
+         *
+         * 两类特殊值要注意：
+         *   - `errorStoppedReason`：这不是抓取错误，而是**服务端决定停止抓取**的结论
+         *     （如「连续 3 次无法解析成订阅源」）。它有自己的语义，所以单独一个字段。
+         *   - 脏订阅（`!parsed.ok`）：压根没进抓取队列，没有抓取错误，只有一个数据问题原因。
+         */
         errorMessage: !parsed.ok
           ? describeSubscriptionReject(parsed.reason)
-          : entry?.fetchingStoppedAt
-            // 停止抓取的原因要原样告诉用户，并说明怎么恢复 —— 只说"出错了"等于让他无从下手
-            ? `${entry.fetchingStoppedReason ?? "连续解析失败"}。已停止自动抓取，修正地址或等源站修复后点「恢复」继续。`
-            : status === "error" ? lastErrorLabel(entry) : undefined,
+          // 只有真处于 error 才下发原文。
+          //
+          // 为什么必须加这个门：worker 抓成功时会把 errorStreak 清 0，但
+          // `lastErrorMessage` 要等到**下一次**成功抓取才被清（而且走的是另一条路径）。
+          // 中间这段窗口里 status 已经是 active、`errorStreak` 也是 0，可原文还挂着 ——
+          // 于是前端会一边显示「活跃」一边显示错误，侧边栏还会把它算进「有源抓取失败」。
+          // 判断口径统一用 status，别让前端从「有没有 errorMessage」推断健康状态。
+          : (status === "error" ? (entry?.lastErrorMessage ?? undefined) : undefined),
+        /** HTTP 状态码（源站答复过才有）：403 与 404 的处置相反，不能让前端从文本里猜 */
+        errorStatus: status === "error" ? (entry?.lastErrorStatus ?? undefined) : undefined,
+        /** errno code（`ETIMEDOUT` / `ENOTFOUND` / `ESSRFBLOCKED` …）：比文本稳定 */
+        errorCode: status === "error" ? (entry?.lastErrorCode ?? undefined) : undefined,
+        /** 异常类名（`FeedParseError` / `HttpStatusError` / `Error`） */
+        errorName: status === "error" ? (entry?.lastErrorName ?? undefined) : undefined,
+        /**
+         * 连续失败期间报过的**不同错误**（旧 → 新，最多 5 种）。
+         *
+         * 上面几个 `error*` 字段只描述**最后一次**失败；历史回答的是另一个问题：
+         * 「这段时间里错误变过没有」。一个源先 502（源站挂）后 ETIMEDOUT（网络也变了）时，
+         * 只看最后一条会把前一个问题完全掩盖掉，排查方向就错了。
+         */
+        errorHistory: status === "error" ? (entry?.errorHistory ?? undefined) : undefined,
+        /**
+         * 被系统自动停止抓取的原因（服务端结论，非抓取错误）。
+         * 有它意味着「它不会再自己重试了」，前端据此把「重试」升成主按钮。
+         */
+        errorStoppedReason: status === "error" ? (entry?.fetchingStoppedReason ?? undefined) : undefined,
+        /** 失败了多少次（连续）：前端用它区分「偶发一次」与「已经连续 60 次」 */
+        errorStreak: status === "error" ? (entry?.errorStreak ?? undefined) : undefined,
+        /** 最近一次失败的时刻（ISO）：前端显示相对时间 */
+        lastErrorAt: status === "error" ? (entry?.lastErrorAt ?? undefined) : undefined,
         lastFetchedAt: entry?.lastFetchedAt,
         lastNewEntryAt: entry?.lastNewEntryAt,
         // 抓取地址：编辑订阅弹窗只读展示（前端离线时回退本地 FeedDoc）
@@ -431,19 +481,6 @@ export async function listSubscriptionsForUser(userId: string) {
       }
     }),
   ]
-}
-
-/**
- * 错误信息。
- *
- * 旧模型里具体错误（超时、404、解析失败）存在 `feeds.error_message`，现在只存了
- * 「上次失败时刻」与连续次数 —— 具体原因随 worker 日志走。
- * 保留这个函数是为了前端 `FeedSubscriptionItem.errorMessage` 字段不出现 "undefined"。
- */
-function lastErrorLabel(entry: { lastErrorAt?: string, errorStreak?: number } | undefined): string | undefined {
-  if (!entry?.lastErrorAt) return undefined
-  const times = entry.errorStreak && entry.errorStreak > 1 ? `（连续 ${entry.errorStreak} 次）` : ""
-  return `最近一次抓取失败于 ${new Date(entry.lastErrorAt).toLocaleString()}${times}`
 }
 
 /** MCP / 路由用的「订阅一个 URL」组合操作 */

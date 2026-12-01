@@ -1,4 +1,5 @@
 import { createCouchDb } from "../couchdb/client"
+import type { FetchErrorHistoryItem } from "../rss/fetch-error"
 
 /**
  * 每个 owner 库里的 `_local/schedule` 文档 —— 抓取调度状态与每源保留条数的**唯一存放处**。
@@ -35,8 +36,41 @@ export interface SourceScheduleEntry {
   lastFetchedAt?: string
   /** 上次抓到**新条目**的时刻；自适应降频按它算 */
   lastNewEntryAt?: string
-  /** 上次抓取失败的最近时刻（失败也算一次抓取，否则坏源会被每轮重试） */
-  lastErrorAt?: string
+  /**
+   * 上次抓取失败的最近时刻（失败也算一次抓取，否则坏源会被每轮重试）。
+   *
+   * 可为 null：手动重试时显式清空（见 refetchFeed）。`mergeSourceSchedule` 里
+   * `undefined` 表示「不动这个字段」，要清值得用 null —— 与 `nextCheckAt` 同一套路。
+   */
+  lastErrorAt?: string | null
+  /**
+   * 上次失败的**原始**错误文本（未经翻译，见 rss/fetch-error.ts 的 toErrorFacts）。
+   *
+   * 只存计数不存原因时，订阅管理页只能显示「最近一次抓取失败于 X」——
+   * 用户看不出是域名没了、被墙、还是站点返回了登录页，也就无从决定该改地址还是该等。
+   *
+   * 这里刻意存**原文**而不是「给人看的一句话」：翻译与措辞是展示层的职责，
+   * 放服务端会让前端拿不到真正的原始错误，且改文案要发后端。
+   */
+  lastErrorMessage?: string | null
+  /** 上次失败的 HTTP 状态码（源站答复过才有）。403 与 404 的处置相反，前端不该从文本里猜。 */
+  lastErrorStatus?: number | null
+  /** 上次失败的 errno code（`ETIMEDOUT` / `ENOTFOUND` / `ESSRFBLOCKED` …）。比文本稳定。 */
+  lastErrorCode?: string | null
+  /** 上次失败的异常类名（`FeedParseError` / `HttpStatusError` / `Error`）。 */
+  lastErrorName?: string | null
+  /**
+   * 连续失败期间的**错误历史**（旧 → 新，最多 `MAX_ERROR_HISTORY` 种）。
+   *
+   * 为什么需要它：上面那几个 `last*` 字段只记得住**最后一次**错误。而一个源连续
+   * 失败几十次时，中间可能换过错误（502 源站挂 → ETIMEDOUT 网络也变了），
+   * 只看最后一条会把前一个问题完全掩盖掉，排查方向是错的。
+   *
+   * 内容相同的连续失败会合并成一条（累加 `count`），所以这里存的是
+   * 「最近报过哪几种不同的错误」而不是每次失败的流水账。
+   * 抓取成功时清空（与其它 last* 字段一起）。
+   */
+  errorHistory?: FetchErrorHistoryItem[] | null
   /** 连续失败次数（成功一次归零，调度器按它指数退避） */
   errorStreak?: number
   /** 上次响应是否带条件请求验证器（无验证器的源降频更激进，见 workers/fetch-schedule.ts） */
@@ -66,7 +100,12 @@ export interface SourceScheduleEntry {
    * （或源站修复）后点「恢复」即可继续。这与「暂停」是同一语义，只是触发者是系统。
    */
   fetchingStoppedAt?: string | null
-  /** 停止抓取的原因（给人看的一句话，展示在订阅状态里） */
+  /**
+   * 停止抓取的原因 —— 注意这是**服务端的判定结论**，不是抓取错误原文。
+   *
+   * 例如「连续 3 次无法解析成订阅源」。它描述的是「我们为什么决定不再试」，
+   * 与「这一次抓取得了什么错」（lastErrorMessage）是两件事，所以分开存。
+   */
   fetchingStoppedReason?: string | null
 }
 

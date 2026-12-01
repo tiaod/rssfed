@@ -9,6 +9,7 @@ import { mergeSourceSchedule, readSchedule } from "../services/owner-schedule"
 import { isFeedDue, fetchIntervalMs, feedJitterMs, nextCheckAtFrom, shouldStopFetching, type FetchScheduleOptions } from "./fetch-schedule"
 import { parseSubscription, normalizeFeedUrl, type ParsedSubscription } from "../couchdb/subscription-doc"
 import { FeedParseError, HttpStatusError } from "../rss/parser"
+import { appendErrorHistory, toErrorFacts } from "../rss/fetch-error"
 import { collectScheduleTargets } from "../services/owner-platform"
 import { listBotSubscribers, syncBotEntriesToUser } from "../services/bot-subscription-sync"
 import { recordFetchRound } from "../services/timeline-events"
@@ -145,6 +146,13 @@ export async function runFetchJob(job: Job<FetchJobData>): Promise<{
       lastFetchedAt: startedAt.toISOString(),
       ...(result.newEntries > 0 ? { lastNewEntryAt: startedAt.toISOString() } : {}),
       errorStreak: 0,
+      // 上次失败的原因必须一起清掉：不清的话一个已经恢复的源会永远挂着老错误，
+      // 用户看到「HTTP 404」而现在其实抓得好好的 —— 与 nextCheckAt 显式置 null 同一个理由。
+      lastErrorMessage: null,
+      lastErrorStatus: null,
+      lastErrorCode: null,
+      lastErrorName: null,
+      errorHistory: null,
       // 抓成功了就说明能解析（哪怕是空 feed）：清掉解析失败计数与自动停止状态
       parseFailStreak: 0,
       hasValidators,
@@ -203,12 +211,27 @@ export async function runFetchJob(job: Job<FetchJobData>): Promise<{
     const waitMs = Math.max(serverWaitMs ?? 0, backoffMs)
     // 达到上限就自动停止抓取（保留订阅与已抓内容），把原因写给用户看
     const stopReason = shouldStopFetching({ parseFailStreak })
+    // 这一次失败**到底是什么错**：只记「什么时候失败过、连续几次」的话，
+    // 订阅管理页只能显示一句「最近一次抓取失败于 X」，用户看不出该改地址还是该等。
+    //
+    // 这里只提取**事实**（原文 / 状态码 / errno / 异常类名），不做翻译也不分类 ——
+    // 那是前端的职责（见 rss/fetch-error.ts 文件头）。
+    const facts = toErrorFacts(err)
+    // 连续失败期间保留**错误历史**：`last*` 只记得住最后一次，而中间可能换过错误
+    // （502 源站挂 → ETIMEDOUT 网络也变了）。只看最后一条会把前一个问题掩盖掉。
+    // 内容相同的连续失败会合并成一条（见 appendErrorHistory），不会膨胀。
+    const errorHistory = appendErrorHistory(entry?.errorHistory, facts, startedAt.toISOString())
     await mergeSourceSchedule(ownerDbName, feedId, {
       // 失败也算"抓过一次"，否则坏源会被同一轮反复重试
       lastFetchedAt: startedAt.toISOString(),
       lastErrorAt: startedAt.toISOString(),
       errorStreak: previous + 1,
       parseFailStreak,
+      lastErrorMessage: facts.errorMessage,
+      lastErrorStatus: facts.errorStatus ?? null,
+      lastErrorCode: facts.errorCode ?? null,
+      lastErrorName: facts.errorName ?? null,
+      errorHistory,
       // 成功路径会把它清回 0；这里只在真的判定停止时写非空
       ...(stopReason
         ? { fetchingStoppedAt: startedAt.toISOString(), fetchingStoppedReason: stopReason }
