@@ -60,6 +60,14 @@ export interface SourceScheduleEntry {
   /** 上次失败的异常类名（`FeedParseError` / `HttpStatusError` / `Error`）。 */
   lastErrorName?: string | null
   /**
+   * 上次失败时源站返回的是**人机验证页**（取自响应头 `cf-mitigated`，通常是 `challenge`）。
+   *
+   * 与 `lastErrorStatus` 分开存，因为它在事实层面和多一个 403 没区别、处置却完全相反：
+   * 普通 403 还能换地址/调代理试试，挑战页是源站要一个能跑 JS 的浏览器 ——
+   * 服务端抓取结构上做不到（见 rss/fetch-error.ts 的 FetchErrorFacts.errorChallenge）。
+   */
+  lastErrorChallenge?: string | null
+  /**
    * 连续失败期间的**错误历史**（旧 → 新，最多 `MAX_ERROR_HISTORY` 种）。
    *
    * 为什么需要它：上面那几个 `last*` 字段只记得住**最后一次**错误。而一个源连续

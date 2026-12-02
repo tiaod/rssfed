@@ -94,6 +94,60 @@ describe('各类错误给的建议', () => {
   })
 })
 
+describe('人机验证页不能被当成普通 403', () => {
+  /**
+   * 事实层面两者都是「403」，处置却相反：
+   *   - 普通 403：被拉黑 / 要登录 —— 还能试换地址、调代理；
+   *   - 挑战页：源站要一个能跑 JS 的浏览器 —— 服务端结构上做不到，重试只会撞同一张 HTML。
+   *
+   * 若走成普通 403 的分支，界面会把用户推向"去确认是否需要登录"，方向完全错。
+   * 实测来源：`https://cn.technode.com/feed`（Cloudflare，`cf-mitigated: challenge`）。
+   */
+  it('有 errorChallenge 时归为 challenge，而不是 http', () => {
+    expect(classifyFetchError({ errorStatus: 403, errorChallenge: 'challenge' })).toBe('challenge')
+    // 没有这个事实时仍然是普通 403（别把普通拒绝也当成验证页）
+    expect(classifyFetchError({ errorStatus: 403 })).toBe('http')
+  })
+
+  it('说清「重试/换地址/换代理都没用」，并指出真正的出路', () => {
+    const a = fetchErrorAdvice({ errorStatus: 403, errorChallenge: 'challenge' })
+    expect(a.kind).toBe('challenge')
+    expect(a.title).toContain('人机验证')
+    expect(a.action).toMatch(/重试|代理/)
+    // 唯一可行方向：换一个不设验证的源（例如镜像）
+    expect(a.action).toMatch(/镜像|RSSHub/)
+  })
+
+  it('结构性失败：不套「下一轮会自己恢复」那句话', () => {
+    const a = fetchErrorAdvice({ errorStatus: 403, errorChallenge: 'challenge', errorStreak: 2 })
+    expect(a.action).not.toContain('不用处理')
+    expect(a.structural).toBe(true)
+  })
+
+  it('挑战页不会出现「确认是否需要登录」这种误导（那是普通 403 的建议）', () => {
+    const a = fetchErrorAdvice({ errorStatus: 403, errorChallenge: 'challenge' })
+    expect(a.action).not.toContain('需要登录')
+  })
+
+  it('历史列表里也用挑战页的标题，而不是「源站拒绝访问」', () => {
+    const entries = describeErrorHistory([
+      {
+        errorMessage: 'HTTP 403',
+        errorStatus: 403,
+        errorChallenge: 'challenge',
+        count: 5,
+        at: '2026-12-01T00:00:00.000Z',
+        lastAt: '2026-12-02T00:00:00.000Z'
+      }
+    ])
+    expect(entries).toHaveLength(1)
+    expect(entries[0]!.kind).toBe('challenge')
+    expect(entries[0]!.title).toContain('人机验证')
+    // 原文仍然原样保留（扫读看标题，核对看原文）
+    expect(entries[0]!.raw).toBe('HTTP 403')
+  })
+})
+
 describe('未知错误不丢信息', () => {
   it('标题是「抓取失败」，但明确指向下方原文', () => {
     const a = fetchErrorAdvice({ errorMessage: '某种没见过的新错误' })

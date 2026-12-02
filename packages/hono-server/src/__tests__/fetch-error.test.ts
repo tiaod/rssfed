@@ -53,6 +53,25 @@ describe("toErrorFacts 提取事实", () => {
     expect(f.errorMessage).toBe("HTTP 502")
   })
 
+  it("人机验证页标记取自响应头 cf-mitigated（与普通 403 区分开）", () => {
+    // 实测 cn.technode.com 的响应：403 + cf-mitigated: challenge + text/html。
+    // 不把这个头带出来，前端只能看到"403"，而去建议用户"确认是否需要登录"——方向是错的。
+    const f = toErrorFacts(new HttpStatusError(403, { "cf-mitigated": "challenge" }))
+    expect(f.errorChallenge).toBe("challenge")
+    expect(f.errorStatus).toBe(403)
+  })
+
+  it("没有 cf-mitigated 时不留这个字段（普通 403 不能被当成验证页）", () => {
+    const f = toErrorFacts(new HttpStatusError(403, {}))
+    expect(f.errorChallenge).toBeUndefined()
+    expect(f.errorStatus).toBe(403)
+  })
+
+  it("cf-mitigated 是数组时取第一个（Node 的响应头形态）", () => {
+    const f = toErrorFacts(new HttpStatusError(503, { "cf-mitigated": ["challenge", "other"] }))
+    expect(f.errorChallenge).toBe("challenge")
+  })
+
   it("拿不到的信息不硬编（缺失字段就是 undefined，不是空串或占位符）", () => {
     const f = toErrorFacts(new Error("某种失败"))
     expect(f.errorStatus).toBeUndefined()

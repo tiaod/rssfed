@@ -27,6 +27,8 @@ export type FetchErrorKind
     | 'network'
   /** 源站返回 4xx/5xx（具体含义看 status） */
     | 'http'
+  /** 源站返回人机验证/挑战页（Cloudflare 等）：要一个能跑 JS 的浏览器，服务端拿不到正文 */
+    | 'challenge'
   /** 目标地址是内网/保留地址，被 SSRF 闸门拦下 */
     | 'blocked'
   /** 响应体不是 RSS/Atom/JSON Feed（登录页、维护页、WAF 挑战页） */
@@ -56,20 +58,25 @@ export function classifyFetchError(facts: FetchErrorFacts): FetchErrorKind {
     return 'blocked'
   }
 
-  // ③ HTTP 状态：源站答复过，分类最确定
+  // ③ 人机验证页：**排在 HTTP 状态之前**。它通常也是 403，但处置和普通 403 相反 ——
+  //    走 ④ 就会告诉用户"换地址通常没用、去确认是否要登录"，而真正的原因是
+  //    "对方要浏览器跑 JS 验人"。这类事实由服务端从响应头 cf-mitigated 取下来。
+  if (facts.errorChallenge) return 'challenge'
+
+  // ④ HTTP 状态：源站答复过，分类最确定
   if (typeof facts.errorStatus === 'number' && facts.errorStatus >= 400) {
     return 'http'
   }
 
-  // ④ 响应体超限 / 解压失败
+  // ⑤ 响应体超限 / 解压失败
   if (/响应体超过上限/.test(text)) return 'too-large'
 
-  // ⑤ 解析失败形态的文案（有些路径把解析错误包成了普通 Error，name 不是 FeedParseError）
+  // ⑥ 解析失败形态的文案（有些路径把解析错误包成了普通 Error，name 不是 FeedParseError）
   if (/Unrecognized feed format|Invalid feed format|Unsupported feed format/i.test(text)) {
     return 'parse'
   }
 
-  // ⑥ errno code
+  // ⑦ errno code
   if (code === 'ENOTFOUND') return 'dns'
   if (
     code && [
@@ -80,7 +87,7 @@ export function classifyFetchError(facts: FetchErrorFacts): FetchErrorKind {
     return 'network'
   }
 
-  // ⑦ 文本兜底（老记录没有 code/name，只有一句 message）
+  // ⑧ 文本兜底（老记录没有 code/name，只有一句 message）
   if (/ENOTFOUND|getaddrinfo/i.test(text)) return 'dns'
   if (/timeout|timed out|socket hang up|network socket disconnected|EAI_AGAIN/i.test(text)) {
     return 'network'
@@ -216,7 +223,7 @@ function unknownAdvice(facts: FetchErrorFacts): FetchErrorAdvice {
   }
 }
 
-const ADVICE: Record<Exclude<FetchErrorKind, 'http' | 'unknown'>, Omit<FetchErrorAdvice, 'kind'>> = {
+const ADVICE: Record<Exclude<FetchErrorKind, 'http' | 'unknown' | 'challenge'>, Omit<FetchErrorAdvice, 'kind'>> = {
   'dns': {
     title: '域名解析不出来',
     action: '检查订阅地址里的域名有没有拼错；如果地址是复制来的，确认站点没有改域名。域名过期或 DNS 异常也会这样。',
@@ -250,6 +257,27 @@ const ADVICE: Record<Exclude<FetchErrorKind, 'http' | 'unknown'>, Omit<FetchErro
 }
 
 /**
+ * 人机验证页（Cloudflare / Turnstile 之类）。
+ *
+ * 与普通 403 分开写，因为处置完全相反：普通 403 还能试着换地址、换代理、改 UA，
+ * 而这一类的本质是**源站要一个能执行 JS 的浏览器来验人**。服务端抓取结构上做不到，
+ * 重试一万次也只会拿到同一张挑战页 HTML —— 所以这里明确说"别改地址、也别指望代理"，
+ * 并把"换用 RSSHub 之类的镜像源"作为唯一的出路摆出来。
+ */
+function challengeAdvice(facts: FetchErrorFacts): FetchErrorAdvice {
+  const server = facts.errorChallenge && facts.errorChallenge !== 'challenge'
+    ? `（对方标记：${facts.errorChallenge}）`
+    : ''
+  return {
+    kind: 'challenge',
+    title: '源站要求浏览器人机验证',
+    action: `源站前面挡了一层人机验证（Cloudflare 之类）${server}，只对能执行脚本的浏览器放行。服务端抓取跑不了那套验证，所以重试、改地址、换代理都不会有用 —— 用浏览器能打开不代表抓取能打开。可行的做法是换一个不设验证的源（例如该站的 RSSHub 镜像路由），或直接用镜像站提供的订阅地址。`,
+    actionable: true,
+    structural: true
+  }
+}
+
+/**
  * 按事实给建议。`stopped` 优先于一切。
  *
  * 为什么 stopped 最高优先级：被系统自动停止的源**不会再重试**，
@@ -275,9 +303,11 @@ export function fetchErrorAdvice(
   const kind = classifyFetchError(facts)
   const base = kind === 'http'
     ? httpAdvice(legacyStatus(facts))
-    : kind === 'unknown'
-      ? unknownAdvice(facts)
-      : { kind, ...ADVICE[kind] }
+    : kind === 'challenge'
+      ? challengeAdvice(facts)
+      : kind === 'unknown'
+        ? unknownAdvice(facts)
+        : { kind, ...ADVICE[kind] }
 
   const streak = facts.errorStreak ?? 0
   // 偶发几次：不值得让用户动手。把「下一轮会自己再试」明说出来，
@@ -401,6 +431,9 @@ function normalizeHistoryItem(
       ?? (typeof legacy.code === 'string' ? legacy.code : undefined),
     errorName: item.errorName
       ?? (typeof legacy.name === 'string' ? legacy.name : undefined),
+    // `errorChallenge` 没有旧键名（它比这套键名晚出现），原样带过即可。
+    // 不带上它，历史里的挑战页会被当成普通 403 显示 —— 正是这次要修的那个混淆。
+    errorChallenge: item.errorChallenge,
     // 记账字段原样带过：它们没有新旧两种写法，但丢了就没法折叠与显示次数
     count: item.count,
     at: item.at,
@@ -412,6 +445,7 @@ function normalizeHistoryItem(
 function advTitleFor(facts: FetchErrorFacts): string {
   const kind = classifyFetchError(facts)
   if (kind === 'http') return httpAdvice(legacyStatus(facts)).title
+  if (kind === 'challenge') return challengeAdvice(facts).title
   if (kind === 'unknown') return '抓取失败'
   return ADVICE[kind].title
 }

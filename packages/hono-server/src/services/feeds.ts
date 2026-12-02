@@ -351,6 +351,7 @@ export async function refetchFeed(userId: string, feedId: string): Promise<boole
     lastErrorStatus: null,
     lastErrorCode: null,
     lastErrorName: null,
+    lastErrorChallenge: null,
     errorHistory: null,
     // 上一轮的时间窗也一并清掉：手动刷新不该被系统写下的 nextCheckAt 挡住
     nextCheckAt: null,
@@ -439,6 +440,13 @@ export async function listSubscriptionsForUser(userId: string) {
         errorCode: status === "error" ? (entry?.lastErrorCode ?? undefined) : undefined,
         /** 异常类名（`FeedParseError` / `HttpStatusError` / `Error`） */
         errorName: status === "error" ? (entry?.lastErrorName ?? undefined) : undefined,
+        /**
+         * 源站返回的是人机验证页（响应头 `cf-mitigated`，通常是 `challenge`）。
+         *
+         * 单独下发是因为它和普通 403 在界面上必须区分：普通 403 还能试着换地址/挂代理，
+         * 挑战页要一个能跑 JS 的浏览器，服务端永远拿不到正文，重试只会一直撞同一张 HTML。
+         */
+        errorChallenge: status === "error" ? (entry?.lastErrorChallenge ?? undefined) : undefined,
         /**
          * 连续失败期间报过的**不同错误**（旧 → 新，最多 5 种）。
          *

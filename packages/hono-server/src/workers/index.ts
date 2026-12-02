@@ -152,6 +152,7 @@ export async function runFetchJob(job: Job<FetchJobData>): Promise<{
       lastErrorStatus: null,
       lastErrorCode: null,
       lastErrorName: null,
+      lastErrorChallenge: null,
       errorHistory: null,
       // 抓成功了就说明能解析（哪怕是空 feed）：清掉解析失败计数与自动停止状态
       parseFailStreak: 0,
@@ -231,6 +232,7 @@ export async function runFetchJob(job: Job<FetchJobData>): Promise<{
       lastErrorStatus: facts.errorStatus ?? null,
       lastErrorCode: facts.errorCode ?? null,
       lastErrorName: facts.errorName ?? null,
+      lastErrorChallenge: facts.errorChallenge ?? null,
       errorHistory,
       // 成功路径会把它清回 0；这里只在真的判定停止时写非空
       ...(stopReason

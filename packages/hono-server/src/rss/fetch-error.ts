@@ -57,6 +57,20 @@ export interface FetchErrorFacts {
    * （vitest 模块隔离、将来若拆包），name 是稳定的判别面。
    */
   errorName?: string
+  /**
+   * 源站这次返回的是**人机验证/挑战页**（值取自响应头 `cf-mitigated`，通常是 `challenge`）。
+   *
+   * 为什么值得单独拎出来：它和普通 403 的处置完全不同，而两者在事实层面都只是"403"。
+   *   - 普通 403：需要登录 / 按 UA 拦爬虫 / 按 IP 拉黑 —— 换地址或加代理可能有用；
+   *   - 挑战页：源站要一个能跑 JS 的浏览器来验人。服务端抓取**结构上做不到**，
+   *     也不是配置能解决的，硬试只会一直拿到同一张 HTML。
+   * 不把它带出来，界面就只能说"被拒绝"，用户会去反复改地址、加代理，全是白费。
+   *
+   * 实测（2026-12-02）：`https://cn.technode.com/feed` 由 Cloudflare 前挡，
+   * 浏览器里能打开（执行了挑战脚本），服务端直连稳定拿到
+   * `403 + cf-mitigated: challenge + content-type: text/html`。
+   */
+  errorChallenge?: string
 }
 
 /**
@@ -120,9 +134,24 @@ export function toErrorFacts(err: unknown): FetchErrorFacts {
     errorMessage: describeFetchError(err),
     ...(typeof status === 'number' && Number.isFinite(status) ? { errorStatus: status } : {}),
     ...(errnoCode(err) ? { errorCode: errnoCode(err)! } : {}),
-    ...(err instanceof Error && err.name ? { errorName: err.name } : {})
+    ...(err instanceof Error && err.name ? { errorName: err.name } : {}),
+    ...challengeOf(err)
   }
   return facts
+}
+
+/**
+ * 从响应头里取「这是人机验证页」这条事实。
+ *
+ * 只读 `cf-mitigated`（Cloudflare 挑战页的标准标记）：它是**源站自己声明的**，
+ * 比按 HTML 内容猜（"含 Just a moment" 之类）稳定得多，也不会把普通错误页误判。
+ * 没有这个头就当没有这件事 —— 宁可不提示，也不要给一句错的方向。
+ */
+function challengeOf(err: unknown): { errorChallenge?: string } {
+  const headers = (err as { headers?: Record<string, unknown> } | undefined)?.headers
+  const raw = headers?.['cf-mitigated']
+  const value = Array.isArray(raw) ? raw[0] : raw
+  return typeof value === 'string' && value ? { errorChallenge: value } : {}
 }
 
 // ── 连续失败的历史 ───────────────────────────────────────────────────────────

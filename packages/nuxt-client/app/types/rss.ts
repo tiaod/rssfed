@@ -99,6 +99,13 @@ export interface FetchErrorFacts {
   /** 异常类名（`FeedParseError` / `HttpStatusError` / `Error`） */
   errorName?: string
   /**
+   * 源站返回的是**人机验证/挑战页**（值来自响应头 `cf-mitigated`，通常是 `challenge`）。
+   *
+   * 有它意味着「403 是因为对方要一个能跑 JS 的浏览器」，与普通 403（被拉黑、要登录）
+   * 的处置完全相反：后者还能换地址、调代理，前者服务端再怎么重试都拿不到正文。
+   */
+  errorChallenge?: string
+  /**
    * 被系统**自动停止抓取**的原因（服务端结论，如「连续 3 次无法解析成订阅源」）。
    *
    * 注意它与 `errorMessage` 语义不同：后者是「这一次抓取得了什么错」，
