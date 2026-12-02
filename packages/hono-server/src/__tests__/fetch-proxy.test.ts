@@ -11,8 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 const ENV_KEYS = [
   "RSS_FETCH_PROXY", "rss_fetch_proxy",
   "RSS_FETCH_NO_PROXY", "rss_fetch_no_proxy",
-  "RSS_FETCH_PREFER", "rss_fetch_prefer",
-  "RSS_FETCH_ROUTE_TTL", "rss_fetch_route_ttl",
+  "RSS_FETCH_PROXY_HOSTS", "rss_fetch_proxy_hosts",
   "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
   "NO_PROXY", "no_proxy",
 ] as const
@@ -87,12 +86,13 @@ describe("抓取代理环境变量", () => {
 })
 
 /**
- * 代理链路好坏是按域名的：2026-10-10 实测 Clash 节点下 openai.com / wired.com /
- * naturecanada.ca 直连 0.5-0.7s 就通、走代理直接挂死；而 news.ycombinator.com /
- * discord.com 必须走代理。所以代理第一次网络级失败后要回退直连，否则一刀切代理会把
- * 原本正常的源弄挂。
+ * 走哪条链路**只由配置决定**，失败不自动换另一条。
+ *
+ * 旧版是「先试一条、网络级失败再换另一条，并按域名记住哪条走通过」。那套机制让实际
+ * 走哪条链路取决于这台机器此前的失败经验：配置、日志、行为三者对不上，代理挂死时
+ * 还会静默回落直连把故障藏起来。现在删掉了，行为由 `shouldProxy` 一次定死。
  */
-describe("代理失败回退直连", () => {
+describe("失败不自动换链路", () => {
   const servers: import("node:http").Server[] = []
 
   afterEach(async () => {
@@ -112,7 +112,7 @@ describe("代理失败回退直连", () => {
     return `http://127.0.0.1:${port}/feed`
   }
 
-  it("代理连不上时回退直连，抓取仍然成功", async () => {
+  it("走代理的域名即使代理连不上也不回落直连（抓取直接失败）", async () => {
     const url = await serveRss()
     // 死代理（端口 1 必然 ECONNREFUSED）+ 让本机也走代理（默认是绕过本机）
     const parser = await load({
@@ -121,9 +121,8 @@ describe("代理失败回退直连", () => {
     })
     expect(parser.shouldProxy(url)).toBe(true)
 
-    const feed = await parser.parseFeedUrl(url)
-    expect(feed.title).toBe("本地源")
-    expect(feed.items[0]?.title).toBe("条目一")
+    // 目标站其实活着，但因为配置指定走代理而代理是死的 → 必须失败，不能偷跑直连
+    await expect(parser.parseFeedUrl(url)).rejects.toThrow()
   })
 
   it("没有代理时不回退（直连失败就是失败）", async () => {
@@ -131,112 +130,61 @@ describe("代理失败回退直连", () => {
     await expect(parser.parseFeedUrl("http://127.0.0.1:1/feed")).rejects.toThrow()
   })
 
-  it("isNetworkError 只认网络级失败，HTTP 状态码不触发回退", async () => {
-    const { isNetworkError } = await load({})
+  it("只尝试配置指定的那一条链路", async () => {
+    const proxy = await load({ RSS_FETCH_PROXY: "http://127.0.0.1:7890" })
+    const proxyCalls: boolean[] = []
+    await proxy.withRouteDecision("https://example.com/feed", async (useProxy: boolean) => {
+      proxyCalls.push(useProxy)
+      throw Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" })
+    }).catch(() => {})
+    expect(proxyCalls).toEqual([true])
 
-    expect(isNetworkError(Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" }))).toBe(true)
-    expect(isNetworkError(new Error("Request timeout"))).toBe(true)
-    expect(isNetworkError(new AggregateError([Object.assign(new Error("x"), { code: "ENETUNREACH" })]))).toBe(true)
-    expect(isNetworkError(new Error("HTTP 404"))).toBe(false)
-    expect(isNetworkError(new Error("HTTP 403"))).toBe(false)
-    expect(isNetworkError(new Error("Unsupported feed format: html"))).toBe(false)
-  })
-
-  /**
-   * 回退要「记住」：图片缓存是逐张下载的（还带 4 次重试），每个域名都先撞一次代理超时的话，
-   * 一个源就能跑几分钟（实测单 job 158.9s）。订阅抓取与图片下载共用这一层，记忆也共享。
-   */
-  it("代理失败后记住该域名：同一域名第二次直连优先，别的域名不受影响", async () => {
-    const parser = await load({ RSS_FETCH_PROXY: "http://127.0.0.1:7890" })
-    const calls: boolean[] = []
-    const request = async (useProxy: boolean) => {
-      calls.push(useProxy)
-      if (useProxy) throw Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" })
-      return "ok"
-    }
-
-    expect(await parser.withProxyFallback("https://example.com/feed", request)).toBe("ok")
-    expect(calls).toEqual([true, false])
-
-    calls.length = 0
-    expect(await parser.withProxyFallback("https://example.com/feed", request)).toBe("ok")
-    expect(calls).toEqual([false])
-
-    calls.length = 0
-    await parser.withProxyFallback("https://other.example.org/feed", request)
-    expect(calls).toEqual([true, false])
-  })
-
-  it("HTTP 状态码不换链路（4xx/5xx 换代理也一样）", async () => {
-    const parser = await load({ RSS_FETCH_PROXY: "http://127.0.0.1:7890" })
-    const calls: boolean[] = []
-    const request = async (useProxy: boolean) => {
-      calls.push(useProxy)
-      throw new Error("HTTP 404")
-    }
-
-    await expect(parser.withProxyFallback("https://example.com/feed", request)).rejects.toThrow("HTTP 404")
-    expect(calls).toEqual([true])
-  })
-
-  it("两条链路都断时，错误里带两边的原因", async () => {
-    const parser = await load({ RSS_FETCH_PROXY: "http://127.0.0.1:7890" })
-    const request = async (useProxy: boolean) => {
-      throw Object.assign(new Error(useProxy ? "connect ETIMEDOUT" : "connect ECONNREFUSED"), {
-        code: useProxy ? "ETIMEDOUT" : "ECONNREFUSED",
-      })
-    }
-
-    await expect(parser.withProxyFallback("https://example.com/feed", request))
-      .rejects.toThrow(/代理失败.*ETIMEDOUT.*直连也失败.*ECONNREFUSED/)
-  })
-
-  it("未配代理时只走一次直连", async () => {
-    const parser = await load({})
-    const calls: boolean[] = []
-
-    await parser.withProxyFallback("https://example.com/feed", async (useProxy: boolean) => {
-      calls.push(useProxy)
-      return "ok"
-    })
-    expect(calls).toEqual([false])
+    const direct = await load({})
+    const directCalls: boolean[] = []
+    await direct.withRouteDecision("https://example.com/feed", async (useProxy: boolean) => {
+      directCalls.push(useProxy)
+      throw Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" })
+    }).catch(() => {})
+    expect(directCalls).toEqual([false])
   })
 })
 
-/**
- * 默认全程走代理 = 每个能直连的源都在烧代理流量。RSS_FETCH_PREFER=direct 让「能直连的
- * 先直连」，被墙域名在第一次网络级失败后由路由记忆自动改走代理（见 parser.ts 文件头）。
- */
-describe("RSS_FETCH_PREFER=direct：能直连的不烧代理", () => {
-  it("先直连；直连网络失败回退代理，并记住代理", async () => {
-    const parser = await load({ RSS_FETCH_PROXY: "http://127.0.0.1:7890", RSS_FETCH_PREFER: "direct" })
-    const calls: boolean[] = []
-    const request = async (useProxy: boolean) => {
-      calls.push(useProxy)
-      if (!useProxy) throw Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" })
-      return "ok"
-    }
+/** `RSS_FETCH_PROXY_HOSTS`：只有名单内域名走代理，其余直连且失败不回退。 */
+describe("RSS_FETCH_PROXY_HOSTS 按域名指定", () => {
+  it("只有名单内域名走代理", async () => {
+    const { shouldProxy } = await load({
+      RSS_FETCH_PROXY: "http://127.0.0.1:7890",
+      RSS_FETCH_PROXY_HOSTS: "news.ycombinator.com, .google.com",
+    })
 
-    expect(await parser.withProxyFallback("https://blocked.example.com/feed", request)).toBe("ok")
-    expect(calls).toEqual([false, true])
-
-    // 第二次沿用「最近走通过」的代理，不再先撞一次直连超时
-    calls.length = 0
-    expect(await parser.withProxyFallback("https://blocked.example.com/feed", request)).toBe("ok")
-    expect(calls).toEqual([true])
+    expect(shouldProxy("https://news.ycombinator.com/rss")).toBe(true)
+    expect(shouldProxy("https://www.google.com/feed")).toBe(true)
+    // 名单外的能直连就直连，失败也不换链路
+    expect(shouldProxy("https://techcrunch.com/feed/")).toBe(false)
+    expect(shouldProxy("https://github.com/feed")).toBe(false)
   })
 
-  it("直连成功时记住直连，后续不再尝试代理", async () => {
-    const parser = await load({ RSS_FETCH_PROXY: "http://127.0.0.1:7890", RSS_FETCH_PREFER: "direct" })
-    const calls: boolean[] = []
-    const request = async (useProxy: boolean) => {
-      calls.push(useProxy)
-      return "ok"
-    }
+  it("名单不影响本机绕过的优先级（NO_PROXY 仍然生效）", async () => {
+    const { shouldProxy } = await load({
+      RSS_FETCH_PROXY: "http://127.0.0.1:7890",
+      RSS_FETCH_PROXY_HOSTS: "localhost,127.0.0.1",
+    })
 
-    await parser.withProxyFallback("https://direct.example.com/feed", request)
-    await parser.withProxyFallback("https://direct.example.com/feed", request)
-    expect(calls).toEqual([false, false])
+    // 即使在名单里，本机地址也被 NO_PROXY 拦下 —— 否则本地 RSSHub 会被丢进代理
+    expect(shouldProxy("http://localhost:1200/acfun/article/110")).toBe(false)
+  })
+
+  it("留空表示不限制（配了代理就是全局代理）", async () => {
+    const { shouldProxy } = await load({ RSS_FETCH_PROXY: "http://127.0.0.1:7890" })
+
+    expect(shouldProxy("https://techcrunch.com/feed/")).toBe(true)
+    expect(shouldProxy("https://news.ycombinator.com/rss")).toBe(true)
+  })
+
+  it("没配代理时名单不起作用", async () => {
+    const { shouldProxy } = await load({ RSS_FETCH_PROXY_HOSTS: "news.ycombinator.com" })
+
+    expect(shouldProxy("https://news.ycombinator.com/rss")).toBe(false)
   })
 })
 

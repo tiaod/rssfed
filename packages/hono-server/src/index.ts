@@ -15,6 +15,7 @@ import { shutdownTimelineMaintenance, startTimelineMaintenance } from "./workers
 import { shutdownBots, ensureFedifySchema } from "./bots"
 import { bootstrapAdminFromEnv } from "./bootstrap-admin"
 import { startImageCacheGc } from "./images/cache-gc"
+import { loadProxyHosts } from "./services/proxy-hosts"
 
 const port = parseInt(process.env.PORT ?? "3001")
 
@@ -108,6 +109,14 @@ ensureFedifySchema().then(() => {
   console.log("[Fedify] schema ready")
 }).catch((err) => {
   console.error("Failed to ensure Fedify schema:", err)
+})
+
+// 抓取代理域名名单：管理员在后台改过就以数据库为准，否则用环境变量兜底。
+// 失败不阻塞启动（读库异常时保持 env 那份，与未接数据库前行为一致）。
+loadProxyHosts().then((hosts) => {
+  console.log(`[ProxyHosts] 生效名单：${hosts.length ? hosts.join(", ") : "（不限制，配了代理则全局走）"}`)
+}).catch((err) => {
+  console.error("Failed to load proxy hosts:", err)
 })
 
 // 图片缓存（抓取去重的中间产物）按 IMAGE_CACHE_TTL_DAYS 定期清理：异步跑，不阻塞启动

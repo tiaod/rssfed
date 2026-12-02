@@ -20,6 +20,9 @@ import {
   normalizeIframeWhitelist,
   resolveIframeWhitelist
 } from "../iframe-whitelist"
+import { ProxyHostsError, normalizeProxyHosts } from "../rss/proxy-hosts"
+import { getProxyHosts } from "../rss/parser"
+import { applyProxyHosts } from "../services/proxy-hosts"
 
 type SiteSettingsVariables = { userId: string }
 
@@ -36,7 +39,7 @@ export type SiteSettingsUpdate = Partial<
     SiteSettings,
     "siteTitle" | "description" | "primaryColor" | "skin"
     | "pwaShortName" | "pwaDisplay" | "pwaThemeColor" | "pwaBackgroundColor"
-    | "iframeWhitelist"
+    | "iframeWhitelist" | "proxyHosts"
   >
 >
 
@@ -45,6 +48,8 @@ interface NormalizedUpdate {
   patch: SiteSettingsUpdate
   /** 字段未出现 = 不修改；null = 恢复内置默认 */
   iframeWhitelist?: string[] | null
+  /** 字段未出现 = 不修改；null = 删掉数据库配置、回退环境变量 */
+  proxyHosts?: string[] | null
 }
 
 const HEX_COLOR_RE = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i
@@ -121,6 +126,11 @@ function normalizeUpdate(body: unknown): NormalizedUpdate {
     result.iframeWhitelist = normalizeIframeWhitelist(src.iframeWhitelist)
   }
 
+  // ── 抓取代理域名名单（null = 回退环境变量；空数组 = 不限制） ──
+  if (src.proxyHosts !== undefined) {
+    result.proxyHosts = normalizeProxyHosts(src.proxyHosts)
+  }
+
   return result
 }
 
@@ -162,6 +172,10 @@ function serialize(row: SiteSettings) {
     iframeWhitelist: resolveIframeWhitelist(row.iframeWhitelist),
     /** 内置默认列表：管理员界面用它做「恢复默认」与「是否仍是默认」的判断 */
     iframeWhitelistDefaults: DEFAULT_IFRAME_WHITELIST,
+    /** 数据库里存的原值：null = 没在界面上配过（抓取用环境变量那份） */
+    proxyHosts: row.proxyHosts,
+    /** 抓取层**当前实际生效**的名单（含环境变量回退）。界面用它回显「真正在用的规则」 */
+    proxyHostsEffective: getProxyHosts(),
     extras: row.extras,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -344,13 +358,18 @@ siteSettingsAdminRouter.get("/", requireAdmin, async (c) => {
 siteSettingsAdminRouter.put("/", requireAdmin, async (c) => {
   try {
     const body = await c.req.json()
-    const { patch, iframeWhitelist } = normalizeUpdate(body)
+    const { patch, iframeWhitelist, proxyHosts } = normalizeUpdate(body)
     if (iframeWhitelist !== undefined) patch.iframeWhitelist = iframeWhitelist
+    if (proxyHosts !== undefined) patch.proxyHosts = proxyHosts
     await ensureSiteSettingsRow()
     const [row] = await db.update(siteSettings).set(patch).where(eq(siteSettings.id, SITE_ID)).returning()
+    // 抓取层在写库成功之后才切换到新名单：反过来会出现「界面显示旧值、实际按新值抓取」。
+    // 不传值时跳过，避免把「没改名单」误当成「清空名单」。
+    if (proxyHosts !== undefined) applyProxyHosts(proxyHosts)
     return c.json(row ? serialize(row) : {})
   } catch (err) {
     if (err instanceof ApiError) return c.json({ error: err.message }, err.status)
+    if (err instanceof ProxyHostsError) return c.json({ error: err.message }, 422)
     throw err
   }
 })

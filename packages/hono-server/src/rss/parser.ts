@@ -22,17 +22,63 @@ import { parseRetryAfter, parseServerPacing } from "../workers/fetch-schedule"
  * RSS_FETCH_NO_PROXY 默认绕过本机（localhost/127.0.0.1/::1）——RSSHUB_BASE_URL 指向本地实例，
  * 不绕过的话本地请求会被丢给代理。
  *
- * 代理链路好坏是**按域名**的（见 fetchUrl 注释），所以先走哪条路由由两项共同决定：
- *   1. `RSS_FETCH_PREFER`：没有该域名的路由记忆时先试哪条（`proxy` 默认 / `direct`）；
- *   2. 路由记忆：某域名最近走通的那条链路优先，网络级失败再切另一条（TTL 见 ROUTE_MEMO_TTL_MS）。
- * 对于「直连就能通」的源，默认的 `proxy` 偏好会把每一轮抓取都塞进计费代理；
- * 想省代理流量就设 `RSS_FETCH_PREFER=direct`，被墙的域名会在第一次失败后被记住、之后自动改走代理。
+ * ## 走不走代理是**配置决定的，不是试出来的**
+ *
+ * 早期版本会「先试一条链路，网络级失败再自动换另一条」，并按域名记住哪条走通过
+ * （路由记忆 + `RSS_FETCH_PREFER`）。那套机制的代价比收益大：
+ *
+ *   - **行为不可预期**：配置只说「代理在哪」，实际走哪条取决于这台机器此前的失败经验，
+ *     同一个源在两次抓取里可能走不同链路；出问题时看日志/配置都推不出来。
+ *   - **故障被掩盖**：代理挂死时静默回落直连，看起来一切正常，实际一直在绕过代理，
+ *     等你要靠代理访问的源集体失败才发现。
+ *   - **被墙判定靠撞**：`direct` 偏好下每个被墙域名都要先白等满一次 10s 超时。
+ *
+ * 现在只有两个开关，都是显式的：
+ *   1. `RSS_FETCH_PROXY` 留空 → 永不使用代理；
+ *   2. 代理域名名单为空 → 配了代理时**所有**（非 NO_PROXY 的）域名都走代理；
+ *      名单非空 → 只有名单内域名走代理，其余一律直连，失败也不回退。
+ *
+ * 名单有两个来源，优先级是「数据库 → 环境变量」：管理员在后台保存过就用数据库那份
+ * （`site_settings.proxy_hosts`，运行时可改、立刻生效，见 setProxyHosts），
+ * 没配过则回退 `RSS_FETCH_PROXY_HOSTS`（部署级兜底，单机部署与以前完全一致）。
+ * 要「能直连的不烧代理、被墙的走代理」，就把被墙域名填进名单。
  */
 const PROXY = process.env.RSS_FETCH_PROXY || process.env.rss_fetch_proxy
 const NO_PROXY = (process.env.RSS_FETCH_NO_PROXY || process.env.rss_fetch_no_proxy || "localhost,127.0.0.1,::1")
   .split(",").map((s) => s.trim().toLowerCase().replace(/^\[|\]$/g, "")).filter(Boolean)
-/** 没有路由记忆时先试哪条：proxy（默认，被墙站点快）| direct（省代理流量） */
-const PREFER_DIRECT = (process.env.RSS_FETCH_PREFER || process.env.rss_fetch_prefer || "proxy").toLowerCase() === "direct"
+/**
+ * 只有名单内的域名走代理（空前缀/子域写法，与 NO_PROXY 一致）。
+ * 空数组表示「不限制」—— 配了 RSS_FETCH_PROXY 就是全局代理，保持与旧配置兼容。
+ *
+ * 这是**部署级兜底**：管理员在后台保存过名单后，以数据库里的为准（见 setProxyHosts）。
+ */
+const ENV_PROXY_HOSTS = (process.env.RSS_FETCH_PROXY_HOSTS || process.env.rss_fetch_proxy_hosts || "")
+  .split(",").map((s) => s.trim().toLowerCase().replace(/^\[|\]$/g, "")).filter(Boolean)
+
+/**
+ * 当前生效的代理域名名单。null = 用环境变量那份。
+ *
+ * 用可变模块级状态而不是每请求读库，是因为 `shouldProxy()` 在抓取热路径上同步调用
+ * （每个 feed、每张图），不能变成 async。写入方是 `services/proxy-hosts.ts`：
+ * 它在启动时载入一次，管理员保存后在写库成功时同步刷新。
+ *
+ * 名单变化后**立即生效**，不需要重启 —— 这正是把它从 env 搬进数据库的目的。
+ */
+let runtimeProxyHosts: string[] | null = null
+
+/**
+ * 注入生效的名单（null = 回退环境变量）。由 services/proxy-hosts.ts 调用。
+ *
+ * 传进来的值应当是**已归一化**的主机名数组（见 rss/proxy-hosts.ts 的 normalizeProxyHosts）。
+ */
+export function setProxyHosts(hosts: string[] | null): void {
+  runtimeProxyHosts = hosts ? [...hosts] : null
+}
+
+/** 当前生效的名单（含环境变量回退）。供管理接口回显与测试断言。 */
+export function getProxyHosts(): string[] {
+  return runtimeProxyHosts ?? [...ENV_PROXY_HOSTS]
+}
 
 // 连接级代理可复用，创建一次即可（内部有连接池）。keepAlive 让同一目标的后续请求复用
 // 已建立的 CONNECT 隧道：代理链路每请求省一次 TCP+TLS 握手（2026-10-18 实测同一 host
@@ -63,25 +109,37 @@ export function fetchAgentFor(useProxy: boolean, isHttps: boolean): http.Agent |
 // 自建 RSSHub 是运维显式配置的抓取目标，改写产物要能连通（见 ssrf-guard.ts 的 trustedEndpoints）
 allowTrustedEndpoint(rssHubBaseUrl)
 
+/** 名单匹配：`example.com` 命中自身与子域，`.example.com` 写法等价，`*` 表示全部 */
+function matchesHostList(host: string, list: string[]): boolean {
+  if (list.length === 0) return false
+  return list.some((pattern) => {
+    if (pattern === "*") return true
+    const p = pattern.startsWith(".") ? pattern.slice(1) : pattern
+    return host === p || host.endsWith(`.${p}`)
+  })
+}
+
 /**
- * 该 URL 是否应走抓取代理：未配置代理时恒为 false；
- * 配置了则按 RSS_FETCH_NO_PROXY（支持 *.example.com / .example.com / host 写法）判断。
+ * 该 URL 是否应走抓取代理。**纯配置决定，不看历史成败**（见文件头注释）。
+ *
+ * - 没配 `RSS_FETCH_PROXY` → 永远 false；
+ * - 命中 `RSS_FETCH_NO_PROXY`（默认本机）→ false；
+ * - 名单非空且没命中 → false（其余一律直连）；
+ * - 否则 true。
  */
 export function shouldProxy(url: string): boolean {
   if (!PROXY) return false
   let host: string
   try {
-    // IPv6 字面量在 URL.hostname 里带方括号，归一化掉再去比 NO_PROXY
+    // IPv6 字面量在 URL.hostname 里带方括号，归一化掉再去比
     host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, "")
   } catch {
     return false
   }
-  if (NO_PROXY.length === 0) return true
-  return NO_PROXY.every((pattern) => {
-    if (pattern === "*") return false
-    const p = pattern.startsWith(".") ? pattern.slice(1) : pattern
-    return host !== p && !host.endsWith(`.${p}`)
-  })
+  if (matchesHostList(host, NO_PROXY)) return false
+  const hosts = getProxyHosts()
+  if (hosts.length === 0) return true
+  return matchesHostList(host, hosts)
 }
 
 // ── 归一化后的 feed / item 类型（供 routes 和 workers 消费） ──
@@ -344,27 +402,6 @@ function stripHtml(html: string): string {
 }
 
 // ── HTTP 抓取 ──
-
-/**
- * 是否属于「换一条链路还有救」的网络级失败：连不上 / 超时 / 被重置 / DNS 失败。
- *
- * 只有这类才值得回退重试。HTTP 4xx/5xx 是对方服务器的答复，换代理也一样，不要重试
- * （否则 404 的源每次抓取都要多花一轮时间）。
- */
-export function isNetworkError(err: unknown): boolean {
-  const NETWORK_CODES = new Set([
-    "ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH",
-    "EPIPE", "ENOTFOUND", "EAI_AGAIN", "ECONNABORTED", "ERR_SOCKET_CONNECTION_TIMEOUT",
-  ])
-  const isNetwork = (e: unknown) => {
-    const code = (e as NodeJS.ErrnoException | undefined)?.code
-    if (typeof code === "string" && NETWORK_CODES.has(code)) return true
-    return e instanceof Error && /timeout|socket hang up|network socket disconnected/i.test(e.message)
-  }
-  // happy-eyeballs 下多 IP 全失败抛的是没有 message 的 AggregateError，要摊开看
-  if (err instanceof AggregateError && err.errors?.length) return err.errors.some(isNetwork)
-  return isNetwork(err)
-}
 
 /** 把错误压成一行可读信息（AggregateError 摊开，带 errno code） */
 function describeError(err: unknown): string {
@@ -662,105 +699,26 @@ function requestOnce(url: string, useProxy: boolean, extraHeaders: http.Outgoing
   })
 }
 
-/** 单条链路（代理 / 直连）的路由记忆 */
-interface RouteMemo {
-  /** 最近一次走通的链路 */
-  prefer: "proxy" | "direct"
-  at: number
-}
-
 /**
- * 「这个域名哪条链路最近走通过」的短期记忆（默认 TTL 30 分钟，可用 RSS_FETCH_ROUTE_TTL 调）。
+ * 取一次 URL，走代理还是直连由 `shouldProxy` 按配置一次定死。
  *
- * 为什么要记：两条链路都要试，而失败要等满超时才有结论。图片缓存是**逐张**下载的，
- * 要是每张图都先撞一次错误链路，一个源就能跑几分钟（2026-10-10 实测单个抓取 job 158.9s、
- * 队列吞吐掉到 0.4 个/分钟）。记录走通的那条之后，同一域名的后续请求直接沿用它。
+ * **不做失败回退**（旧版的「先试一条、网络级失败再换另一条」已删除，原因见文件头注释）：
+ * 一条链路失败就是这次抓取失败，错误如实上抛给调度层去记 `errorStreak` / 退避。
  *
- * 与旧实现（只记「代理失败过的域名」）的区别：**直连失败同样要记** —— 否则
- * `RSS_FETCH_PREFER=direct` 下被墙站点每轮抓取都会先撞满一次直连超时。
+ * 订阅抓取（fetchFeed）与图片下载（images/fetch.ts 的 httpGet）共用这一层。
  */
-const ROUTE_MEMO_TTL_MS = envInt("RSS_FETCH_ROUTE_TTL", 30 * 60 * 1000)
-const routeMemos = new Map<string, RouteMemo>()
-
-function urlHost(url: string): string {
-  try {
-    return new URL(url).hostname.toLowerCase()
-  } catch {
-    return ""
-  }
-}
-
-/** 该域名下一轮先试哪条链路：优先沿用它最近走通的那条，否则按 RSS_FETCH_PREFER */
-function routePreference(host: string): "proxy" | "direct" {
-  if (host) {
-    const memo = routeMemos.get(host)
-    if (memo) {
-      if (Date.now() - memo.at <= ROUTE_MEMO_TTL_MS) return memo.prefer
-      routeMemos.delete(host)
-    }
-  }
-  return PREFER_DIRECT ? "direct" : "proxy"
-}
-
-/** 记下该域名这次走通的链路（供后续请求沿用） */
-function rememberRoute(host: string, prefer: "proxy" | "direct"): void {
-  if (host) routeMemos.set(host, { prefer, at: Date.now() })
-}
-
-/**
- * 按「该域名的路由记忆 → 网络级失败再切另一条」的顺序取一次 URL，取数逻辑交给 request(useProxy)。
- *
- * 两条链路都要试的原因见 fetchFeed 注释；HTTP 4xx/5xx 是服务器给的答复，不换链路重试。
- * 订阅抓取（fetchFeed）与图片下载（images/fetch.ts 的 httpGet）共用这一层，
- * 所以「哪条链路能用」的记忆也是两边共享的。
- */
-export async function withProxyFallback<T>(url: string, request: (useProxy: boolean) => Promise<T>): Promise<T> {
+export async function withRouteDecision<T>(url: string, request: (useProxy: boolean) => Promise<T>): Promise<T> {
   // 每主机串行闸门（见 utils/host-pacing.ts）：同一个站的多个源不该同时被打。
   // 放在这里能覆盖所有出网请求 —— feed 抓取与图片下载都走这个函数。
-  //
-  // 代价（已知且接受）：名额包住了**整条 fallback**，所以"代理挂死 10s → 再试直连"
-  // 的期间，该 host 的其它请求也在排队。严格说代理超时那次并没有打到目标站，
-  // 本可以不占名额；但把名额收窄到单次 attempt 会让代码复杂不少，而收益只在
-  // 「代理坏了」时才体现 —— 那种情况下整条链路本来就慢，多等几秒不是瓶颈。
-  return withHostSlot(url, () => withProxyFallbackInner(url, request))
-}
-
-async function withProxyFallbackInner<T>(url: string, request: (useProxy: boolean) => Promise<T>): Promise<T> {
-  if (!shouldProxy(url)) return request(false)
-
-  const host = urlHost(url)
-  // 走通过的那条优先；没记忆时按 RSS_FETCH_PREFER（默认代理，因为被墙站点走代理快）
-  const preferred = routePreference(host)
-  const first = preferred === "proxy" ? { useProxy: true, name: "代理" } : { useProxy: false, name: "直连" }
-  const second = preferred === "proxy" ? { useProxy: false, name: "直连" } : { useProxy: true, name: "代理" }
-  let firstError: unknown
-
-  for (const [i, attempt] of [first, second].entries()) {
-    try {
-      const result = await request(attempt.useProxy)
-      // 这次走通了：记住链路，下一轮直接沿用它（节点恢复/被墙变化都由下一次成功自动纠正）
-      rememberRoute(host, attempt.useProxy ? "proxy" : "direct")
-      return result
-    } catch (err) {
-      if (!isNetworkError(err)) throw err
-      if (i === 0) {
-        firstError = err
-        continue
-      }
-      throw new Error(`${first.name}失败（${describeError(firstError)}）；${second.name}也失败（${describeError(err)}）`)
-    }
-  }
-  throw firstError as Error
+  return withHostSlot(url, () => request(shouldProxy(url)))
 }
 
 /**
- * 抓取 feed 原始文本（代理/直连切换、重定向、gzip 解压、ETag/Last-Modified 条件请求）。
+ * 抓取 feed 原始文本（按配置选链路、重定向、gzip 解压、ETag/Last-Modified 条件请求）。
  * 超时 10 秒，最多跟随 5 次重定向；服务端回 304 时 `notModified` 为 true 且不含正文。
  *
- * 为什么要回退：代理链路好坏是**按域名**的。2026-10-10 实测（Clash 节点）：
- * openai.com / wired.com / naturecanada.ca 直连 0.5-0.7s 就通、走代理直接挂死到超时；
- * 而 news.ycombinator.com / discord.com 直连必然超时、走代理 0.4-0.9s。
- * 所以两条链路都要试，先试哪条由 RSS_FETCH_PREFER 与路由记忆决定（见文件头注释）。
+ * 走代理还是直连由 `shouldProxy` 按 `RSS_FETCH_PROXY` / `RSS_FETCH_PROXY_HOSTS` 决定，
+ * **失败不换链路**（见文件头注释）。
  *
  * 为什么要带条件请求：订阅源每 15 分钟抓一轮，绝大多数轮次内容没变。服务端支持
  * ETag/Last-Modified 时，带验证器只换回一个 304（几百字节），而不是整份 XML。
@@ -794,7 +752,7 @@ async function fetchFeedWithRedirects(
     else if (validators!.etag) headers["If-None-Match"] = validators!.etag
   }
 
-  const res = await withProxyFallback(url, (useProxy) => requestOnce(url, useProxy, headers))
+  const res = await withRouteDecision(url, (useProxy) => requestOnce(url, useProxy, headers))
 
   if (res.status === 304) {
     const pacing = parseServerPacing(res.headers)

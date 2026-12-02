@@ -68,6 +68,7 @@ rg -n '^## ' docs/troubleshooting/                      # 只看标题
 - [调度成为瓶颈：owner 数增长时一轮跑不完](fetching.md#调度成为瓶颈owner-数增长时一轮跑不完)
 - [中文源抓进来全是乱码（`body.toString("utf-8")`）](fetching.md#中文源抓进来全是乱码bodytostringutf-8)
 - [代理流量异常高：几百个源每 15 分钟全量重下，且能直连的源也走代理](fetching.md#代理流量异常高几百个源每-15-分钟全量重下且能直连的源也走代理)
+- [抓取走了哪条链路取决于「上次哪条走通过」—— 配置说不清、故障被掩盖](fetching.md#抓取走了哪条链路取决于上次哪条走通过-配置说不清故障被掩盖)
 
 ### [CSP 与安全](security-and-csp.md)
 

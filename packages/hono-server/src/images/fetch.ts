@@ -1,7 +1,7 @@
 import http from "node:http"
 import https from "node:https"
 import sharp from "sharp"
-import { fetchAgentFor, withProxyFallback } from "../rss/parser"
+import { fetchAgentFor, withRouteDecision } from "../rss/parser"
 import { assertFetchableUrl } from "../rss/ssrf-guard"
 import { envInt } from "../env"
 import { withImageSlot } from "./concurrency"
@@ -82,8 +82,9 @@ export async function downloadImage(url: string, maxBytes?: number): Promise<Dow
       // `http://169.254.169.254/...` 的图，服务端就会去取）。每一跳都要查 ——
       // 公网图床 302 到内网地址同样是绕过手法（与 rss/parser.ts 的重定向校验同理）。
       await assertFetchableUrl(current)
-      // 走同一个「先代理、网络级失败回退直连」策略：图床走代理挂死时不再每张图都白等一次超时
-      const res = await withProxyFallback(current, (useProxy) => httpGet(current, maxBytes, useProxy))
+      // 与订阅抓取共用同一套链路选择：走不走代理由 RSS_FETCH_PROXY / RSS_FETCH_PROXY_HOSTS
+      // 按域名决定，失败不换链路（见 rss/parser.ts 文件头）
+      const res = await withRouteDecision(current, (useProxy) => httpGet(current, maxBytes, useProxy))
       if (res.status >= 300 && res.status < 400 && res.headers.location) {
         current = new URL(res.headers.location, current).toString()
         continue
@@ -106,7 +107,7 @@ export async function downloadImage(url: string, maxBytes?: number): Promise<Dow
   }
 }
 
-/** 发起 HTTP(S) GET 并流式收集响应体（超时、大小超限时抛错终止）；useProxy 由 withProxyFallback 决定 */
+/** 发起 HTTP(S) GET 并流式收集响应体（超时、大小超限时抛错终止）；useProxy 由 withRouteDecision 决定 */
 function httpGet(url: string, maxBytes: number | undefined, useProxy: boolean): Promise<{ status: number, headers: http.IncomingHttpHeaders, buffer: Buffer }> {
   // 未显式指定时用全局默认上限
   const limit = maxBytes ?? DEFAULT_MAX_SOURCE_IMAGE_BYTES

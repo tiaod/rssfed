@@ -68,6 +68,11 @@ export const siteSettings = pgTable("site_settings", {
    *  与订阅源同源的嵌入无需登记；本列为 null 时回退内置默认，空数组表示不放行任何第三方嵌入。 */
   iframeWhitelist: jsonb("iframe_whitelist").$type<string[]>(),
 
+  /** 只有名单内的域名走抓取代理（见 rss/proxy-hosts.ts）。
+   *  null = 未配置，回退环境变量 RSS_FETCH_PROXY_HOSTS；空数组 = 显式「不限制」（配了代理即全局走）。
+   *  与 RSS_FETCH_PROXY_HOSTS 的区别只有优先级：本列有值（含空数组）时以它为准。 */
+  proxyHosts: jsonb("proxy_hosts").$type<string[]>(),
+
   /** 预留扩展项（新配置字段暂写此处，避免频繁改表结构） */
   extras: jsonb("extras").$type<Record<string, unknown>>().notNull().default({}),
   createdAt: timestamp("created_at").notNull().defaultNow(),
