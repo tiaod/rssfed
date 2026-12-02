@@ -76,7 +76,14 @@ const form = ref<{ title: string, category: string, view: ViewChoice, url: strin
   view: INHERIT_VIEW,
   url: ''
 })
-const saving = ref(false)
+/**
+ * 「点保存之后、这次保存彻底结束之前」都是它 —— 包含地址校验那段网络请求。
+ *
+ * 校验可能要等目标站点回应（`/discover` 真解析一次），那段时间弹窗看起来什么都没发生，
+ * 用户会以为没点上、再点一次。所以从点下去就置位：按钮转圈并禁用，
+ * 地址框下面同时显示「正在检查」（见 `urlCheck.checking`）。
+ */
+const submitting = ref(false)
 const formError = ref<string | null>(null)
 
 /** bot 订阅的地址是联邦身份，不是可改的抓取目标 */
@@ -102,9 +109,11 @@ const urlChanged = computed(() => {
  * （`/discover`，顺带过 SSRF 闸门），那是个网络请求，不该在打字或失焦时偷偷发。
  *
  * 所以这里没有输入即校验、也没有失焦校验：
- *   - `checking`：保存点下去的这段时间里按钮转圈；
+ *   - `checking`：地址框下面显示「正在检查订阅源」，同时地址框禁用（校验期间改地址
+ *     会让这次请求的结果对不上，见下面的 seq）；
  *   - `error`：校验没过，原因显示在输入框下面，弹窗不关、什么都不写。
- * 校验通过就直接保存 —— 失败才留在这里。
+ * 校验通过就直接保存 —— 失败才留在这里。按钮上的转圈由 `submitting` 负责，
+ * 它从点下保存一直亮到这次保存结束（含校验这段网络等待）。
  */
 const urlCheck = ref<{ checking: boolean, error: string | null }>({ checking: false, error: null })
 
@@ -178,8 +187,10 @@ onBeforeUnmount(() => {
 
 async function save() {
   const sub = props.subscription
-  if (!sub) return
+  // 等待期间再点一次没有任何意义，反而会多发一次 /discover（后一次还会把前一次的 seq 顶掉）
+  if (!sub || submitting.value) return
   formError.value = null
+  submitting.value = true
   try {
     let nextUrl = sub.feedUrl
 
@@ -193,8 +204,6 @@ async function save() {
       const result = await api.feeds.updateSubscription(sub.feedId, { url: checked.url })
       nextUrl = result.url ?? checked.url
     }
-
-    saving.value = true
 
     // 名字 / 分类 / 默认视图是本地的（离线也能改），与服务端那次 PATCH 分开写
     await pouch.updateSubscription(sub.feedId, {
@@ -215,16 +224,20 @@ async function save() {
     const err = e as { data?: { error?: string }, message?: string }
     formError.value = err.data?.error ?? err.message ?? '保存失败'
   } finally {
-    saving.value = false
+    submitting.value = false
   }
 }
 </script>
 
 <template>
+  <!-- 保存（含地址校验那段网络等待）期间不许点遮罩或 Esc 关掉：
+       请求还在飞，关掉弹窗结果就无处落地了（同 OpmlImportModal 的导入中处理）。 -->
   <UModal
     v-model:open="open"
     title="编辑订阅"
     :ui="{ footer: 'justify-end' }"
+    :dismissible="!submitting"
+    :close="submitting ? { disabled: true } : true"
   >
     <template #body>
       <UForm
@@ -253,7 +266,7 @@ async function save() {
         >
           <UInput
             :model-value="urlReadonly ? subscription.feedUrl : form.url"
-            :disabled="urlReadonly"
+            :disabled="urlReadonly || urlCheck.checking"
             trailing
             class="w-full"
             :title="subscription.feedUrl"
@@ -261,7 +274,17 @@ async function save() {
             @update:model-value="(v: string) => { if (!urlReadonly) form.url = v }"
           >
             <template #trailing>
+              <!--
+                校验期间复制按钮也收起来：它换成一个转圈会让人以为「复制中」，
+                而这里真正在跑的是地址检查（文字提示在下面）。
+              -->
+              <UIcon
+                v-if="urlCheck.checking"
+                name="i-lucide-loader-circle"
+                class="size-4 animate-spin text-muted"
+              />
               <UTooltip
+                v-else
                 text="复制订阅源地址"
                 :content="{ side: 'right' }"
               >
@@ -276,6 +299,23 @@ async function save() {
               </UTooltip>
             </template>
           </UInput>
+
+          <!--
+            检查是保存的第一步，可能要等目标站点回应一阵子。不提示的话这段时间看起来
+            像「点了没反应」，用户会再点一次保存。
+          -->
+          <p
+            v-if="urlCheck.checking"
+            class="mt-1.5 flex items-start gap-1.5 text-xs text-muted"
+            role="status"
+            aria-live="polite"
+          >
+            <UIcon
+              name="i-lucide-loader-circle"
+              class="mt-0.5 size-3.5 shrink-0 animate-spin"
+            />
+            <span class="min-w-0">正在检查订阅源…</span>
+          </p>
 
           <!--
             校验只在点保存时发生，所以这里没有「输入中/失焦」的提示：
@@ -324,19 +364,22 @@ async function save() {
     </template>
 
     <template #footer="{ close }">
+      <!-- 保存进行中不让取消/关闭：校验请求还在飞，关掉弹窗会让结果无处落地 -->
       <UButton
         variant="outline"
         color="neutral"
+        :disabled="submitting"
         @click="close"
       >
         取消
       </UButton>
       <UButton
         color="primary"
-        :loading="saving"
+        :loading="submitting"
+        :disabled="submitting"
         @click="save"
       >
-        保存
+        {{ urlCheck.checking ? '检查中…' : '保存' }}
       </UButton>
     </template>
   </UModal>

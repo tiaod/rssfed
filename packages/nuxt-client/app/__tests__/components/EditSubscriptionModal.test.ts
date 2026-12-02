@@ -83,8 +83,9 @@ function copyButton(wrapper: ReturnType<typeof mount>) {
   return wrapper.get('button[aria-label="复制订阅源地址"]')
 }
 
+/** 保存按钮：校验中会改文案，所以按「保存 / 检查中」两种都认 */
 function saveButton(wrapper: ReturnType<typeof mount>) {
-  const hit = wrapper.findAll('button').find(b => b.text() === '保存')
+  const hit = wrapper.findAll('button').find(b => /^(保存|检查中…)$/.test(b.text()))
   if (!hit) throw new Error('弹窗里没有保存按钮')
   return hit
 }
@@ -133,7 +134,7 @@ const STUBS = {
     name: 'UButton',
     props: ['icon', 'label', 'color', 'variant', 'size', 'loading', 'ariaLabel', 'disabled'],
     emits: ['click'],
-    template: '<button class="ubtn" :aria-label="ariaLabel" :data-icon="icon" :data-color="color" :data-variant="variant" :disabled="disabled" @click="$emit(\'click\')"><slot>{{ label }}</slot></button>'
+    template: '<button class="ubtn" :aria-label="ariaLabel" :data-icon="icon" :data-color="color" :data-variant="variant" :data-loading="loading ? \'true\' : undefined" :disabled="disabled" @click="$emit(\'click\')"><slot>{{ label }}</slot></button>'
   },
   UIcon: {
     name: 'UIcon',
@@ -264,6 +265,92 @@ describe('EditSubscriptionModal 订阅源地址', () => {
     await flushPromises()
 
     expect(H.apiDiscover).not.toHaveBeenCalled()
+  })
+
+  it('校验期间显示加载状态：按钮转圈禁用、文案换成「检查中…」、地址框下面提示在检查', async () => {
+    // 卡住 /discover，好观察「保存点下去、校验还没回来」这段中间态
+    let release!: () => void
+    H.apiDiscover.mockImplementation((url: string) => new Promise((resolve) => {
+      release = () => resolve({ feedId: 'feed-1', url, title: '源', items: 1 })
+    }))
+
+    const wrapper = mountModal({
+      feedId: 'feed-1',
+      title: '源',
+      feedUrl: 'https://example.com/feed.xml'
+    })
+
+    await wrapper.findAll('.uinput input')[1]!.setValue('https://new.example/rss')
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+
+    // 校验是保存的第一步，不能等它回来才让按钮转圈 —— 等待期间看起来像没点上
+    const pending = saveButton(wrapper)
+    expect(pending.text()).toBe('检查中…')
+    expect(pending.attributes('data-loading')).toBe('true')
+    expect(pending.attributes('disabled')).toBeDefined()
+
+    // 地址框下面有文字提示，且地址框本身禁用（校验期间改地址会让结果对不上）
+    expect(wrapper.text()).toContain('正在检查订阅源')
+    expect(wrapper.findAll('.uinput input')[1]!.attributes('disabled')).toBeDefined()
+
+    // 校验期间复制按钮换成转圈，免得把「检查中」误读成「复制中」
+    expect(wrapper.find('button[aria-label="复制订阅源地址"]').exists()).toBe(false)
+
+    release()
+    await flushPromises()
+
+    // 校验通过 → 继续走 PATCH，加载状态收干净
+    expect(H.apiUpdate).toHaveBeenCalledTimes(1)
+    expect(saveButton(wrapper).text()).toBe('保存')
+    expect(saveButton(wrapper).attributes('data-loading')).toBeUndefined()
+    expect(wrapper.text()).not.toContain('正在检查订阅源')
+  })
+
+  it('校验失败后加载状态收起，按钮回到「保存」可再试', async () => {
+    H.apiDiscover.mockRejectedValue({ data: { error: '拒绝访问内网/保留地址：127.0.0.1' } })
+    const wrapper = mountModal({
+      feedId: 'feed-1',
+      title: '源',
+      feedUrl: 'https://example.com/feed.xml'
+    })
+
+    await wrapper.findAll('.uinput input')[1]!.setValue('http://127.0.0.1:5984/rss')
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+
+    expect(saveButton(wrapper).text()).toBe('保存')
+    expect(saveButton(wrapper).attributes('data-loading')).toBeUndefined()
+    expect(saveButton(wrapper).attributes('disabled')).toBeUndefined()
+    expect(wrapper.findAll('.uinput input')[1]!.attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).toContain('拒绝访问内网')
+  })
+
+  it('连点保存时只校验一次（等待期间不接受第二次提交）', async () => {
+    let release!: () => void
+    H.apiDiscover.mockImplementation((url: string) => new Promise((resolve) => {
+      release = () => resolve({ feedId: 'feed-1', url, title: '源', items: 1 })
+    }))
+
+    const wrapper = mountModal({
+      feedId: 'feed-1',
+      title: '源',
+      feedUrl: 'https://example.com/feed.xml'
+    })
+
+    await wrapper.findAll('.uinput input')[1]!.setValue('https://new.example/rss')
+    const button = saveButton(wrapper)
+    await button.trigger('click')
+    await flushPromises()
+    // 按钮此时 disabled，但直接再触发一次事件也不能再发一轮（防的是真实的快速双击）
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+
+    expect(H.apiDiscover).toHaveBeenCalledTimes(1)
+
+    release()
+    await flushPromises()
+    expect(H.apiUpdate).toHaveBeenCalledTimes(1)
   })
 
   it('点保存才开始校验：先 /discover，通过后再 PATCH 并写本地', async () => {
