@@ -14,7 +14,7 @@ rg -n '^## ' docs/troubleshooting/                      # 只看标题
 | --- | --- |
 | [`build-and-env.md`](build-and-env.md) | 构建产物、容器内跑脚本、`.env` 何时生效、lint 的覆盖范围、本地开发环境的坑。 |
 | [`couchdb.md`](couchdb.md) | 代理认证、库名与库寻址、PouchDB 同步的 404 / 400 / 401、换账号串数据。 |
-| [`fetching.md`](fetching.md) | 调度与防重入、限流与退避、SSRF 防护、解析失败与放弃、编码、图片与出网流量。 |
+| [`fetching.md`](fetching.md) | 调度与防重入、限流与退避、SSRF 防护、解析失败与放弃、重定向与 Set-Cookie、403 与人机验证页、编码、图片与出网流量。 |
 | [`security-and-csp.md`](security-and-csp.md) | CSP 下发（Caddy / nuxt-security / nonce）、`unsafe-eval` 让列表变空、链接与地址校验。 |
 | [`reverse-proxy.md`](reverse-proxy.md) | 路径分流、联邦端点 404、图标接口被 `/api/*` 抢走、图标名校验脚本。 |
 | [`frontend.md`](frontend.md) | 阅读弹窗（选中 / 关闭）、iframe 排版、同步提示条的残留与卡顿。 |
@@ -69,6 +69,8 @@ rg -n '^## ' docs/troubleshooting/                      # 只看标题
 - [中文源抓进来全是乱码（`body.toString("utf-8")`）](fetching.md#中文源抓进来全是乱码bodytostringutf-8)
 - [代理流量异常高：几百个源每 15 分钟全量重下，且能直连的源也走代理](fetching.md#代理流量异常高几百个源每-15-分钟全量重下且能直连的源也走代理)
 - [抓取走了哪条链路取决于「上次哪条走通过」—— 配置说不清、故障被掩盖](fetching.md#抓取走了哪条链路取决于上次哪条走通过-配置说不清故障被掩盖)
+- [会跳转的 feed 稳定报 403：跳转链上把 `Set-Cookie` 丢了](fetching.md#会跳转的-feed-稳定报-403跳转链上把-set-cookie-丢了)
+- [源站返回人机验证页，却只报一句「HTTP 403」](fetching.md#源站返回人机验证页却只报一句http-403)
 
 ### [CSP 与安全](security-and-csp.md)
 

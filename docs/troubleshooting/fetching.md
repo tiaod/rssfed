@@ -335,3 +335,116 @@
   2026-12-02 本机 121 个订阅 URL 里，只有 `huggingface.co` 直连不通、经代理 200。
 - **注意**：单个 URL 的一次超时不算「被墙」（网络抖动、源站偶发慢都会这样），
   实测要取多次、或直接看调度里是否连续失败，别凭一次 `curl` 就把域名塞进名单。
+
+## 会跳转的 feed 稳定报 403：跳转链上把 `Set-Cookie` 丢了
+
+- **现象**：某个源加进订阅后一直报 `HTTP 403`，但在浏览器里打开同一个地址一切正常
+  （能看到 XML）。反复「立即重试」、改代理都没用。
+  实例：`https://cn.technode.com/feed`（2026-12-02）。
+- **原因**：该站的真实行为是**先 301、再验一块 cookie**：
+  1. `GET /feed` → `301 Location: /feed/`，响应头带 `Set-Cookie: __cf_bm=…`；
+  2. `GET /feed/` **不带**这块 cookie → `403`（Cloudflare 挑战页）；
+     带上 → `200 application/rss+xml`。
+
+  而 `fetchFeedWithRedirects` 原先逐跳跟随时**一个 `Set-Cookie` 都不保存** ——
+  等于一个"记不住东西"的客户端，第二跳永远拿不到第一跳发的通行证。
+  浏览器不会这样（RFC 6265），所以浏览器能打开、我们打不开。
+- **怎么确认的**（别猜，取分布）：反复请求直到出现 301，用**那次响应自己的** `Set-Cookie`
+  请求下一跳，与不带 cookie 的请求对照。实测 4 轮：
+
+  ```
+  带 cookie  -> /feed/ = 200（4/4）
+  不带 cookie -> /feed/ = 403（12 次里 11 次，偶尔 200 是边缘节点差异）
+  ```
+
+  同一实验也排除了两个常见猜测：**换 UA 没用**（`RSSFed/0.1.0` 与完整 Chrome UA 各 25 次
+  全 403）、**补齐浏览器头也没用**（`sec-ch-ua` / `Sec-Fetch-*` / `Accept-Language` 四组
+  组合各 25 次全 403）。所以不是"被当成爬虫"，就是缺凭证。
+- **解法**：新增 `rss/cookie-jar.ts`（`tough-cookie` 上的薄适配层），在
+  `fetchFeedWithRedirects` 里逐跳 `jar.store(url, res.headers["set-cookie"])` /
+  `jar.headerFor(url)`。图片下载（`images/fetch.ts` 的 `downloadImage`）同样的跟随结构，
+  一并接上。
+- **为什么用 `tough-cookie` 而不是自己解析**：这块规则比看上去多得多 —— host-only 与
+  `Domain` 的差别、后缀必须落在 `.` 边界（`evilexample.com` 不能命中 `example.com`）、
+  `Max-Age` 压过 `Expires`、`Path` 的目录默认值与匹配、`Secure` 降级、public suffix
+  （`Domain=com` 要拒掉，靠 tldts 的 PSL 数据）—— 而**每一条错了都只是静默的抓取失败**
+  （表现是"某个源一直 403"），排查成本极高。`tough-cookie` 是这件事的事实标准
+  （axios、got、jsdom、fetch-cookie 都在用）。它本来就已经在依赖树里（jsdom 带进来的），
+  现在从传递依赖升为直接依赖，没有真正多装一份。
+  - 本模块只做两件事：收敛 `Set-Cookie` 的 `string | string[]` 形状，以及
+    **让畸形头不抛错**（`ignoreError`）。其余语义全交给库，不做二次判断。
+  - `looseMode` 是必需的：严格模式会因"不在 public suffix 下"丢掉单段主机名
+    （本地自建服务如 `http://wiki/feed` 很常见），而那正是最容易踩到跳转 + cookie 的场景。
+    实测 `Domain=com` 在 loose 下仍被正确拒绝。
+
+  刻意守住的边界（改这里时别弄丢）：
+  - **jar 的生命周期 = 一次 `fetchFeed`**，不跨轮次持久化。源站用 cookie 表达的是「这次给
+    跳转目标的通行证」；`__cf_bm` 本身也只活 30 分钟，留到下一轮既没依据又让行为随时间漂移。
+  - **非 200 的响应也收 cookie**：挑战页自己会发 `__cf_bm`，"先被塞一块饼、下一跳才放行"
+    的站点不必单独写一遍。
+  - **https 设下的 cookie 不发给明文 http**（中间跳降级时不泄密）。这条会让"本地 http 测试
+    服务带 `Secure`"的场景失败 —— 那是**对的**，测试里别硬塞 `Secure`（见用例注释）。
+  - **不因为畸形条目不抓取**：抓取失败只该由网络/源站决定，不该由一行坏响应头决定。
+    注意 `novalue` 这类输入在 Cookie 头语法里其实是合法的 nameless cookie，
+    所以用例只断言"不抛错"，不断言"被丢弃" —— 该不该留是库的判断。
+- **这不是绕过访问控制**：用的是源站自己在 301 里给出的 cookie，浏览器同款行为。
+  **真正的** Cloudflare 挑战页（`403 + cf-mitigated: challenge`、**没有任何跳转**）照样失败，
+  见下一节。
+- **回归用例**：`src/__tests__/cookie-jar.test.ts`（解析与作用域规则）、
+  `src/__tests__/fetch-redirect-cookie.test.ts`（起一个 301 + 校验 cookie 的本地源站，
+  **从真实 `fetchFeed` 入口**断言拿到正文）。把 parser 里那行 `headers["Cookie"] = cookie`
+  删掉，后者立刻变红（已验证）。
+- **教训**：与[「抓取直连没走受保护的 agent」](#抓取直连没走受保护的-agentssrf-防护整体失效)
+  同一类 —— **库写对了 ≠ 链路用上了**。手里有一个会跳转的真实源时，`curl -L` 通过而
+  抓取失败，就该去看"我们在跳转间丢了什么头"，而不是继续调 UA / 代理。
+
+## 源站返回人机验证页，却只报一句「HTTP 403」
+
+- **现象**：勾上一条还跳起来的 403（上一节修完之后仍失败的那种），订阅卡片只说
+  「源站拒绝访问（HTTP 403）」并让人「用浏览器确认该 feed 是否需要登录」——
+  方向是错的，用户去改地址、挂代理，全是白费。
+  实例：`https://cn.technode.com/feed` 在 301 修复后仍稳定 403，因为**源站直接**返回
+  Cloudflare 挑战页（`cf-mitigated: challenge` + `content-type: text/html`），连 301 都不给。
+- **原因**：`toErrorFacts` 只取了 `status`，响应头丢掉了。而「挑战页」与「普通 403」在
+  事实层面都是 403、处置却**相反**：
+  - 普通 403：被拉黑 / 要登录 / 按 IP 限制 —— 换地址、调代理可能有用；
+  - 挑战页：源站要一个**能执行 JS 的浏览器**来验人 —— 服务端抓取结构上做不到，
+    重试一万次也只是同一张 HTML。浏览器能打开不代表抓取能打开。
+- **解法**：`FetchErrorFacts` 增加 `errorChallenge`（取自响应头 `cf-mitigated`），
+  沿 `_local/schedule` 的 `lastErrorChallenge` → 订阅列表接口 → 前端
+  `utils/fetchErrorHint.ts` 一路透传；前端把它归成独立的 `challenge` 类，
+  文案明确说「重试 / 换地址 / 换代理都不会有用」，并指出唯一出路是换一个不设验证的源
+  （例如该站的 RSSHub 镜像路由）。
+- **只认 `cf-mitigated`，不按 HTML 猜**：它是源站自己声明的，稳定；而按
+  "含 Just a moment" 之类去匹配会把普通错误页误判，给出错方向。
+- **`challenge` 必须排在 HTTP 状态判定之前**：否则会被归进 `http` 分支，
+  又回到"确认是否需要登录"那句误导上。用例
+  `app/__tests__/utils/fetchErrorHint.test.ts` 的「人机验证页不能被当成普通 403」钉了这条。
+- **历史列表也要带上**：`normalizeHistoryItem` 原先只挑已知键名，`errorChallenge` 会被丢掉，
+  于是历史里的挑战页仍显示成「源站拒绝访问」。加字段时要连这里一起改。
+
+### 附：为什么抓取层不用 `ofetch` / `fetch`（2026-12-02 实测结论）
+
+换 `fetch` 类客户端能省掉 `decodeContent`（自动解压）和一部分包装代码，但实测有两个硬问题：
+
+1. **SSRF 的 `lookup` 钩子挂不上去**。`fetch`/`ofetch` 用 `dispatcher` 注入连接配置，
+   而 Node 24 内置的 undici 是 **7.29.0**、依赖树里的 `undici` 包是 **8.11.0**，
+   跨版本传 dispatcher 直接报 `UND_ERR_INVALID_ARG: invalid onRequestStart method`。
+   实测三种写法全 `fetch failed`：`ofetch` + `new Agent({connect:{lookup}})`、
+   原生 `fetch` + 同一 dispatcher、`fetch` + 我们现有的 `https.Agent` 基类。
+   连"换成默认 undici Agent"都失败，可见问题在版本契约而非我们的钩子写法。
+   （`node:internal/deps/undici/undici` 在 Node 24 不允许直接 import，绕不过去。）
+   结果是只剩 `assertFetchableUrl()` 的"先解析再请求"，正是
+   [上面那节](#抓取直连没走受保护的-agentssrf-防护整体失效)批评的 TOCTOU 写法。
+2. **`fetch` 自动解压会抹掉 `content-length`**（实测同域请求返回 `null`），于是
+   「先按 Content-Length 零成本拒绝」失效，`MAX_FEED_BYTES` / `MAX_FEED_DECODED_BYTES`
+   两级计量（压缩态 / 解压后）也无从分别计量 —— 而那套上限是按生产机 2G、
+   4 个 worker 峰值 256MB 推出来的。
+
+另外 `ofetch` 默认对 408/429/5xx **自动重试**，与本项目「失败不自动换链路、退避交给
+`Retry-After` + `errorStreak`」的设计相反（要显式 `retry: false`，Folo 的 SSR 侧也是这么做的）。
+
+**如果将来真要换**，正确的方向是 `undici.request()`（**不是** `fetch`）：实测
+`request(url, { dispatcher: new Agent({ connect: { lookup } }) })` 的 `lookup` 钩子正常触发、
+返回 200。但它给的是未解压流，`decodeContent` 仍得留着，净收益只有 `requestOnce` 的包装，
+而要重写整个安全模块与代理层 —— 收益不划算。真要动，**单独立项验证**，不要混在修 bug 的改动里。
