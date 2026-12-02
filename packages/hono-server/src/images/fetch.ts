@@ -2,6 +2,7 @@ import http from "node:http"
 import https from "node:https"
 import sharp from "sharp"
 import { fetchAgentFor, withRouteDecision } from "../rss/parser"
+import { CookieJar } from "../rss/cookie-jar"
 import { assertFetchableUrl } from "../rss/ssrf-guard"
 import { envInt } from "../env"
 import { withImageSlot } from "./concurrency"
@@ -76,6 +77,9 @@ export interface DownloadOutcome {
 export async function downloadImage(url: string, maxBytes?: number): Promise<DownloadOutcome> {
   try {
     let current = url
+    // 跳转链内保留 Set-Cookie：与 feed 抓取同一类失败（源站 301 时下发通行证，
+    // 下一跳不带就 403），见 rss/cookie-jar.ts 的头注释。
+    const jar = new CookieJar()
     // 最多跟随 3 次重定向
     for (let i = 0; i < 4; i++) {
       // SSRF 闸门：正文图片的 URL 来自订阅源内容，攻击者可控（在 feed 里放一张
@@ -84,7 +88,9 @@ export async function downloadImage(url: string, maxBytes?: number): Promise<Dow
       await assertFetchableUrl(current)
       // 与订阅抓取共用同一套链路选择：走不走代理由 RSS_FETCH_PROXY / RSS_FETCH_PROXY_HOSTS
       // 按域名决定，失败不换链路（见 rss/parser.ts 文件头）
-      const res = await withRouteDecision(current, (useProxy) => httpGet(current, maxBytes, useProxy))
+      const cookie = jar.headerFor(current)
+      const res = await withRouteDecision(current, (useProxy) => httpGet(current, maxBytes, useProxy, cookie))
+      jar.store(current, res.headers["set-cookie"])
       if (res.status >= 300 && res.status < 400 && res.headers.location) {
         current = new URL(res.headers.location, current).toString()
         continue
@@ -108,7 +114,12 @@ export async function downloadImage(url: string, maxBytes?: number): Promise<Dow
 }
 
 /** 发起 HTTP(S) GET 并流式收集响应体（超时、大小超限时抛错终止）；useProxy 由 withRouteDecision 决定 */
-function httpGet(url: string, maxBytes: number | undefined, useProxy: boolean): Promise<{ status: number, headers: http.IncomingHttpHeaders, buffer: Buffer }> {
+function httpGet(
+  url: string,
+  maxBytes: number | undefined,
+  useProxy: boolean,
+  cookie?: string,
+): Promise<{ status: number, headers: http.IncomingHttpHeaders, buffer: Buffer }> {
   // 未显式指定时用全局默认上限
   const limit = maxBytes ?? DEFAULT_MAX_SOURCE_IMAGE_BYTES
   return new Promise((resolve, reject) => {
@@ -128,7 +139,10 @@ function httpGet(url: string, maxBytes: number | undefined, useProxy: boolean): 
       agent,
       timeout: IMAGE_DOWNLOAD_TIMEOUT,
       // 部分图床/防盗链站点拒绝无 UA 请求
-      headers: { "User-Agent": "Mozilla/5.0 (compatible; rssfed/1.0)" },
+      headers: {
+        "User-Agent": "Mozilla/5.0 (compatible; rssfed/1.0)",
+        ...(cookie ? { Cookie: cookie } : {}),
+      },
     }, (res) => {
       const chunks: Buffer[] = []
       let total = 0

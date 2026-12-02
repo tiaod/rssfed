@@ -6,6 +6,7 @@ import { parseFeed } from "feedsmith"
 import { HttpProxyAgent } from "http-proxy-agent"
 import { HttpsProxyAgent } from "https-proxy-agent"
 import { rewriteRssHubUrl, rssHubBaseUrl } from "./rsshub"
+import { CookieJar } from "./cookie-jar"
 import { allowTrustedEndpoint, assertFetchableUrl, guardedHttpAgent, guardedHttpsAgent } from "./ssrf-guard"
 import { envInt } from "../env"
 import { withHostSlot } from "../utils/host-pacing"
@@ -728,13 +729,15 @@ export async function fetchFeed(url: string, validators?: FeedValidators): Promi
   // 改写后的地址（RSSHUB_BASE_URL，通常是 localhost:1200）是运维的可信配置，
   // 对它做内网拦截会把本地 RSSHub 上的所有源一起打死。
   await assertFetchableUrl(url)
-  return fetchFeedWithRedirects(rewriteRssHubUrl(url), validators, 0)
+  // jar 的生命周期 = 这一条跳转链（见 cookie-jar.ts 头注释：不跨轮次持久化）
+  return fetchFeedWithRedirects(rewriteRssHubUrl(url), validators, 0, new CookieJar())
 }
 
 async function fetchFeedWithRedirects(
   url: string,
   validators: FeedValidators | undefined,
   redirects: number,
+  jar: CookieJar,
 ): Promise<FeedFetchResult> {
   if (redirects > MAX_REDIRECTS) throw new Error("Too many redirects")
 
@@ -751,8 +754,16 @@ async function fetchFeedWithRedirects(
     if (validators!.lastModified) headers["If-Modified-Since"] = validators!.lastModified
     else if (validators!.etag) headers["If-None-Match"] = validators!.etag
   }
+  // 前面几跳发下来的 cookie 必须带上，否则「301 顺手给了通行证、下一跳靠它才放行」的站
+  // 会一路 403（实测 cn.technode.com，见 cookie-jar.ts 头注释）
+  const cookie = jar.headerFor(url)
+  if (cookie) headers["Cookie"] = cookie
 
   const res = await withRouteDecision(url, (useProxy) => requestOnce(url, useProxy, headers))
+
+  // 非 200 也可能带 Set-Cookie（挑战页会发 __cf_bm）：先收下再判断，
+  // 这样"先被塞一块饼、下一跳才放行"的路径不必单独写一遍。
+  jar.store(url, res.headers["set-cookie"])
 
   if (res.status === 304) {
     const pacing = parseServerPacing(res.headers)
@@ -771,7 +782,7 @@ async function fetchFeedWithRedirects(
     // 只查首次请求的 URL 等于没查。这里校验的是「下一跳的原始地址」。
     const next = new URL(location, url).href
     await assertFetchableUrl(next)
-    return fetchFeedWithRedirects(next, validators, redirects + 1)
+    return fetchFeedWithRedirects(next, validators, redirects + 1, jar)
   }
 
   const body = await decodeContent(res.body, headerValue(res.headers["content-encoding"]))
