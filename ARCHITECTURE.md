@@ -176,8 +176,8 @@ outbox 路由从该库的 `entries-by-date` 视图读取（见 `routes/bots.ts`�
 - `bots.preferred_username` **必须有唯一约束** —— 它就是联邦标识符 `@username@域名`，ActivityPub
   的 acct 语义要求全局唯一；创建接口对重名返回 409。
 - **Fedify 的表必须放在独立 schema（`fedify`）下，不能留在 `public`**：`fedify_kv_v2` 存着 Bot 的
-  密钥对，留在 `public` 会被 `drizzle-kit push` 当成多余副本 DROP。做法与踩坑细节见
-  [database-and-storage.md](docs/troubleshooting/database-and-storage.md#drizzle-kit-push-要-drop-fedify_kv_v2会删掉-bot-私钥)。
+  密钥对，留在 `public` 会被 `drizzle-kit push` 当成多余副本 DROP（此问题已修复）。做法与踩坑细节见
+  [database-and-storage.md](docs/troubleshooting/database-and-storage.md#drizzle-kit-push-曾要-drop-fedify_kv_v2删掉-bot-私钥已解决)。
 
 ## 文件存储职责
 

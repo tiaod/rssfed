@@ -121,7 +121,8 @@ CSP 下发（Caddy / nuxt-security / nonce）、`unsafe-eval` 让列表变空、
 
 `drizzle-kit push` 的破坏性行为、表结构没生效、S3 桶。
 
-- [`drizzle-kit push` 要 DROP `fedify_kv_v2`，会删掉 Bot 私钥](database-and-storage.md#drizzle-kit-push-要-drop-fedify_kv_v2会删掉-bot-私钥)
+- [`drizzle-kit push` 曾要 DROP `fedify_kv_v2`、删掉 Bot 私钥（已解决）](database-and-storage.md#drizzle-kit-push-曾要-drop-fedify_kv_v2删掉-bot-私钥已解决)
+- [`push` 会静默补删「数据库里有、代码里已没有」的历史残留列](database-and-storage.md#push-会静默补删数据库里有代码里已没有的历史残留列)
 - [加唯一约束时 `push` 会问「是否 truncate 表」](database-and-storage.md#加唯一约束时-push-会问是否-truncate-表)
 - [`pnpm db:push` 没跑，登录接口直接 500](database-and-storage.md#pnpm-dbpush-没跑登录接口直接-500)
 - [上传报 `NoSuchBucket`](database-and-storage.md#上传报-nosuchbucket)
