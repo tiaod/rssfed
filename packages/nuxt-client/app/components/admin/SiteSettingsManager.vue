@@ -21,7 +21,8 @@ const form = ref({
   pwaDisplay: '',
   pwaThemeColor: '',
   pwaBackgroundColor: '',
-  iframeWhitelist: [] as string[]
+  iframeWhitelist: [] as string[],
+  proxyHosts: [] as string[]
 })
 const logoUrl = ref<string | null>(null)
 const logoDarkUrl = ref<string | null>(null)
@@ -29,6 +30,11 @@ const iconUrl = ref<string | null>(null)
 
 /** 正文 iframe 白名单的内置默认（后端下发）：用于「恢复默认」与「是否仍是默认」判断 */
 const whitelistDefaults = ref<string[]>([])
+
+/** 数据库里是否真的存过代理名单；null 表示「跟随环境变量」 */
+const proxyHostsStored = ref<string[] | null>(null)
+/** 抓取层当前实际生效的名单（含环境变量回退），只读展示 */
+const proxyHostsEffective = ref<string[]>([])
 
 const logoInput = ref<HTMLInputElement | null>(null)
 const darkLogoInput = ref<HTMLInputElement | null>(null)
@@ -100,9 +106,14 @@ async function load() {
       pwaDisplay: s.pwaDisplay ?? '',
       pwaThemeColor: s.pwaThemeColor ?? '',
       pwaBackgroundColor: s.pwaBackgroundColor ?? '',
-      iframeWhitelist: s.iframeWhitelist ?? []
+      iframeWhitelist: s.iframeWhitelist ?? [],
+      // 数据库没配时编辑器先展示「当前生效的环境变量那份」，否则界面是空的、
+      // 管理员会以为名单丢了；而点保存前它仍算「跟随环境变量」
+      proxyHosts: s.proxyHosts ?? s.proxyHostsEffective ?? []
     }
     whitelistDefaults.value = s.iframeWhitelistDefaults ?? []
+    proxyHostsStored.value = s.proxyHosts ?? null
+    proxyHostsEffective.value = s.proxyHostsEffective ?? []
     logoUrl.value = s.logoUrl ?? null
     logoDarkUrl.value = s.logoDarkUrl ?? null
     iconUrl.value = s.pwaIconUrl ?? null
@@ -128,7 +139,14 @@ async function save() {
       // 与内置默认完全一致时存 null，保持「跟随默认」：以后默认列表增补条目能自动生效
       iframeWhitelist: listsEqual(form.value.iframeWhitelist, whitelistDefaults.value)
         ? null
-        : [...form.value.iframeWhitelist]
+        : [...form.value.iframeWhitelist],
+      // 数据库从未配过**且**管理员也没改过编辑器内容时，继续回传 null（跟随环境变量）。
+      // 不能只看 proxyHostsStored：那样管理员第一次添加域名也会被当成「没动过」存成 null，
+      // 界面上标签还在、实际却没生效（第一次实现踩过）。
+      proxyHosts: proxyHostsStored.value === null
+        && listsEqual(form.value.proxyHosts, proxyHostsEffective.value)
+        ? null
+        : [...form.value.proxyHosts]
     })
     toast.add({ title: '站点设置已保存', color: 'success' })
     void siteSettings.refresh()
@@ -539,6 +557,53 @@ onMounted(load)
           恢复默认列表
         </UButton>
       </div>
+
+      <!-- 抓取代理：哪些域名走代理 -->
+      <h3 class="text-sm font-semibold text-muted uppercase tracking-wide">
+        抓取代理
+      </h3>
+
+      <UAlert
+        color="neutral"
+        variant="soft"
+        icon="i-lucide-network"
+        title="只有名单内的域名走代理"
+        description="名单为空时不限制：只要服务器配了代理地址，所有域名都会走代理。把被墙的源填进来，能直连的源就不会白烧代理流量。填主机名即可（如 huggingface.co），支持 example.com 匹配自身与子域。"
+      />
+
+      <UFormField
+        label="走代理的域名"
+        description="保存后立即对后续抓取生效，无需重启服务。改动只影响下一次抓取，已经失败的源要等下一轮调度才会恢复。"
+      >
+        <UInputTags
+          v-model="form.proxyHosts"
+          class="w-full"
+          :duplicate="false"
+          add-on-paste
+          placeholder="huggingface.co"
+        />
+      </UFormField>
+
+      <UAlert
+        v-if="proxyHostsStored === null"
+        color="info"
+        variant="soft"
+        icon="i-lucide-info"
+        title="当前跟随服务器环境变量"
+        :description="proxyHostsEffective.length
+          ? `数据库里还没保存过名单，现在生效的是环境变量 RSS_FETCH_PROXY_HOSTS：${proxyHostsEffective.join(', ')}`
+          : '数据库里还没保存过名单，环境变量 RSS_FETCH_PROXY_HOSTS 也是空的 —— 这意味着配了代理时所有域名都走代理。保存本页即可改为按名单走。'"
+      />
+      <UAlert
+        v-else
+        color="neutral"
+        variant="soft"
+        icon="i-lucide-check-circle"
+        title="已按本页名单生效"
+        :description="proxyHostsEffective.length
+          ? `当前生效：${proxyHostsEffective.join(', ')}`
+          : '名单为空：不限制，所有域名都会走代理。'"
+      />
 
       <div class="flex justify-start">
         <UButton

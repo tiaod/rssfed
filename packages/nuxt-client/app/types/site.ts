@@ -20,6 +20,12 @@ export interface SiteSettingsUpdate {
    * null = 恢复内置默认；空数组 = 不放行任何第三方嵌入（与订阅源同源的嵌入不受影响）。
    */
   iframeWhitelist?: string[] | null
+  /**
+   * 只有名单内的域名走抓取代理。
+   * null = 删掉数据库配置、回退环境变量 RSS_FETCH_PROXY_HOSTS；
+   * 空数组 = 不限制（配了代理则所有域名都走）。
+   */
+  proxyHosts?: string[] | null
 }
 
 /** PWA 显示模式的合法取值（与后端 DISPLAY_MODES 一致） */
@@ -60,6 +66,10 @@ export interface SiteSettingsFull extends SiteSettingsPublic {
   iframeWhitelist: string[]
   /** 内置默认白名单：用于「恢复默认」以及判断当前是否仍是默认 */
   iframeWhitelistDefaults: string[]
+  /** 数据库里存的原值：null = 没在界面上配过（抓取用环境变量那份） */
+  proxyHosts?: string[] | null
+  /** 抓取层当前实际生效的名单（含环境变量回退），用于回显「真正在用的规则」 */
+  proxyHostsEffective?: string[]
   extras?: Record<string, unknown>
   createdAt: string
   updatedAt: string
