@@ -521,6 +521,14 @@ const MODAL_CONTENT_CLASS = 'entry-detail-modal-content'
 //
 // 三档都不再给 footer：动作按钮搬到了顶栏（EntryToolbar），底栏没有非它不可的东西，
 // 留着只会把「滚到文末才够得着」这件事重新做一遍。
+//
+// 顶栏高度自己定，不吃主题的 --ui-header-height（默认 4rem）：那一档是给页面导航栏 / 侧边栏 /
+// 阅读栏用的，它们要靠同一个高度把横线接起来；弹窗是浮起来的卡片，没有可对齐的邻居，
+// 而它顶栏里最高只是个 28px 的图标按钮 —— 4rem 的 min-height 会在按钮上下各留一条 18px 的空白，
+// 占掉一整行正文还不显眼。这里按内容收口：28px 按钮 + 上下 py-2 = 44px（min-h-11）。
+// 三条分支的 header 都用这一串，改一处三档一起变。
+const MODAL_HEADER_CLASS = 'shrink-0 min-h-11 py-2 px-4 sm:px-6'
+
 const modalUi = computed(() => {
   if (!isFullscreen.value) {
     // 高度仍跟着内容走：短文章卡片就矮（UModal 的 scrollable=false 变体给了居中和
@@ -531,7 +539,7 @@ const modalUi = computed(() => {
     // 正文能多出一整行高度更划算；手机上 UModal 本来就是 max-h-[calc(100dvh-2rem)]，不用管。
     return {
       content: `${MODAL_CONTENT_CLASS} ${settings.value.entryModalSize} max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-1.5rem)] flex flex-col`,
-      header: 'shrink-0 py-2 px-4 sm:px-6',
+      header: MODAL_HEADER_CLASS,
       // body 基础类自带 flex-1 与 p-4 sm:p-6（这里的正文靠它留边，别再像全屏档那样清成 p-0）；
       // 补 min-h-0（否则子项按内容撑高、overflow 不生效）与 overflow-y-auto，长文到顶后在此内滚
       body: 'min-h-0 overflow-y-auto'
@@ -540,14 +548,14 @@ const modalUi = computed(() => {
   if (settings.value.fixedBars) {
     return {
       content: `${MODAL_CONTENT_CLASS} h-dvh flex flex-col`,
-      header: 'shrink-0 py-2 px-4 sm:px-6',
+      header: MODAL_HEADER_CLASS,
       // UModal body 基础类是 p-4 sm:p-6 且 ui 覆盖只做合并不会替换，必须显式 p-0 清掉，
       // 否则和 slide 内的 px-4 sm:px-6 叠出双倍水平边距
       body: 'flex-1 min-h-0 p-0 sm:p-0'
     }
   }
   // 同样的原因，全屏不固定栏这条路径也要清掉 body 默认的内边距
-  return { content: `${MODAL_CONTENT_CLASS} min-h-dvh flex flex-col`, body: 'flex-1 p-0 sm:p-0' }
+  return { content: `${MODAL_CONTENT_CLASS} min-h-dvh flex flex-col`, header: MODAL_HEADER_CLASS, body: 'flex-1 p-0 sm:p-0' }
 })
 
 // ── 电脑端翻页浮钮的横向落点 ──
@@ -704,6 +712,11 @@ const modalTitle = computed(() => active.value?.feed?.title || active.value?.tit
       关闭放在最左、只留一个图标：它是「离开」这个动作，位置固定在左上角比挤在动作簇末尾
       更好找，也不跟已读/收藏/分享那一排抢注意力。没有文字就必须给 aria-label，
       否则读屏只会念出一个「按钮」。
+
+      -ms-2 / -me-2 是视觉对齐，不是布局微调：图标按钮自己带 6px 内边距，lucide 的 × 字形
+      在 16px 盒里还内缩约 3px，直接放进 24px 的容器内边距里，墨迹会比下方正文的左缘缩进
+      约 9px —— 顶栏高的时候看不出来，收窄到 44px 后左边就显出一块空。把两侧各拉回 8px，
+      × 与右端分享图标的墨迹正好跟正文列对齐（实测距卡片左/右缘 25px，正文 24px）。
     -->
     <template #header>
       <UButton
@@ -711,6 +724,7 @@ const modalTitle = computed(() => active.value?.feed?.title || active.value?.tit
         variant="ghost"
         icon="i-lucide-x"
         size="sm"
+        class="-ms-2"
         aria-label="关闭"
         title="关闭"
         @click="closeEntry"
@@ -730,7 +744,10 @@ const modalTitle = computed(() => active.value?.feed?.title || active.value?.tit
         >{{ counterLabel }}</span>
       </Transition>
 
-      <EntryToolbar :entry="active" />
+      <EntryToolbar
+        :entry="active"
+        class="-me-2"
+      />
     </template>
 
     <template #body>
