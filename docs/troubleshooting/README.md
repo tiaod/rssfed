@@ -17,7 +17,7 @@ rg -n '^## ' docs/troubleshooting/                      # 只看标题
 | [`fetching.md`](fetching.md) | 调度与防重入、限流与退避、SSRF 防护、解析失败与放弃、重定向与 Set-Cookie、403 与人机验证页、编码、图片与出网流量。 |
 | [`security-and-csp.md`](security-and-csp.md) | CSP 下发（Caddy / nuxt-security / nonce）、`unsafe-eval` 让列表变空、链接与地址校验。 |
 | [`reverse-proxy.md`](reverse-proxy.md) | 路径分流、联邦端点 404、图标接口被 `/api/*` 抢走、图标名校验脚本。 |
-| [`frontend.md`](frontend.md) | 阅读弹窗（选中 / 关闭）、iframe 排版、同步提示条的残留与卡顿。 |
+| [`frontend.md`](frontend.md) | 阅读弹窗（选中 / 关闭）、iframe 排版、同步进度条的形态与闪烁、顶部与左下角状态不一致、同步提示条的残留与卡顿。 |
 | [`pwa-and-offline.md`](pwa-and-offline.md) | 断网打不开、新版本不生效、离线数据为空、装到手机与图标。 |
 | [`database-and-storage.md`](database-and-storage.md) | `drizzle-kit push` 的破坏性行为、表结构没生效、S3 桶。 |
 | [`deployment.md`](deployment.md) | 服务器网络与内存、migrate 退出码 0 但没生效、整站 502 的事故链。 |

@@ -1,7 +1,10 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest'
-import { defineComponent } from 'vue'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { computed, defineComponent, effectScope, nextTick } from 'vue'
 import { mount } from '@vue/test-utils'
 import SyncStatusIndicator from '../../components/SyncStatusIndicator.vue'
+import { resetSyncRoundForTest, useSyncRoundSource } from '../../composables/useSyncRound'
+import { summarizeSyncStatuses } from '../../utils/syncStatusSummary'
+import { SYNC_PROGRESS_SETTLE_MS, SYNC_PROGRESS_SHOW_DELAY_MS } from '../../composables/useSyncProgressVisibility'
 
 /**
  * 左下角同步指示器的交互语义：
@@ -11,6 +14,10 @@ import SyncStatusIndicator from '../../components/SyncStatusIndicator.vue'
  *   4. 动作执行后弹层自动收起。
  *
  * 状态文案（含「同步已暂停」）走 utils/syncStatusSummary 的纯函数，另有单测。
+ *
+ * **状态名来自共享的轮次状态**（useSyncRound），由 SyncProgressBar 驱动。所以这里的用例
+ * 必须先装上一份驱动方 —— 否则指示器读到的是初始的 `idle`，与真实运行不符
+ * （之前两处「顶部还在同步、底部已报成功」的矛盾，正是因为各自推导）。
  */
 
 // 只替换掉指示器真正依赖的几样东西：同步状态、暂停开关、本地存储故障、手动同步、体积信息
@@ -130,13 +137,29 @@ const STUBS = {
 }
 
 function mountIndicator() {
-  return mount(SyncStatusIndicator, { global: { stubs: STUBS } })
+  const wrapper = mount(SyncStatusIndicator, { global: { stubs: STUBS } })
+  mountDriver()
+  return wrapper
 }
 
-/** 造一轮同步中：一个源在跑、一个在排队 */
-function setSyncing() {
+/**
+ * 造一轮「正在进行中」：一个源在跑、一个在排队，**并跨过出现延迟**。
+ *
+ * 延迟是两处共享的（见 useSyncRound）：同步刚启动的 300ms 内顶部那条线还不出现，
+ * 底部也因此不谎报「正在同步」—— 这样两处永远一起亮。绝大多数用例关心的是
+ * 「已经稳定在同步中」这个状态，所以这里直接把定时器推过去。
+ * 想验证延迟本身（那 300ms 内两处的表现）的用例，单独用 setSyncingRaw。
+ */
+function setSyncingRaw() {
   H.statuses!['feed-a'] = { status: 'syncing', version: 0 }
   H.statuses!['feed-b'] = { status: 'queued', version: 0 }
+}
+
+/** 造一轮同步中，并等过出现延迟（见上） */
+async function setSyncing() {
+  setSyncingRaw()
+  await nextTick()
+  await vi.advanceTimersByTimeAsync(SYNC_PROGRESS_SHOW_DELAY_MS)
 }
 
 /** 图标按钮（弹层触发器）与弹层里的动作按钮 */
@@ -159,7 +182,41 @@ function detailLines(wrapper: ReturnType<typeof mountIndicator>) {
   return wrapper.findAll('span.text-muted').map(s => s.text())
 }
 
+/**
+ * 每个用例装一份「驱动方」，扮演真实应用里 SyncProgressBar 的角色 ——
+ * 它把瞬时状态表压平成本轮状态，写进共享的 useSyncRound。
+ *
+ * 不装的话指示器读到的是初始 idle，测出来的就不是线上行为。
+ * 这里调**真实的** summarizeSyncStatuses（与组件同一口径），不另写一份统计逻辑 ——
+ * 另写一份等于把「两处各推一遍」的老问题搬进测试里。
+ */
+let driverScope: ReturnType<typeof effectScope> | null = null
+
+function mountDriver() {
+  driverScope = effectScope()
+  driverScope.run(() => {
+    const summary = computed(() => summarizeSyncStatuses(H.statuses! as Parameters<typeof summarizeSyncStatuses>[0], {
+      paused: H.paused!.value,
+      storageError: H.storageBroken!.value
+    }))
+    useSyncRoundSource({
+      active: () => summary.value.remaining > 0,
+      paused: () => H.paused!.value,
+      storageError: () => H.storageBroken!.value,
+      state: () => summary.value.state,
+      progress: () => summary.value.progress,
+      detailProgress: () => summary.value.syncingDetails[0]?.progress,
+      failed: () => summary.value.errorCount > 0
+    })
+  })
+}
+
 beforeEach(() => {
+  // setSyncing() 要跨过出现延迟，需要假定时器（见它的注释）
+  vi.useFakeTimers()
+  driverScope?.stop()
+  driverScope = null
+  resetSyncRoundForTest()
   H.statuses = null
   H.paused = null
   H.storageBroken = null
@@ -178,7 +235,7 @@ beforeEach(() => {
 describe('SyncStatusIndicator（左下角同步指示器）', () => {
   it('正在同步时点图标只打开弹层，不暂停同步', async () => {
     const wrapper = mountIndicator()
-    setSyncing()
+    await setSyncing()
     await wrapper.vm.$nextTick()
 
     // 按钮的语义是「看同步状态」，不再是「暂停同步」
@@ -195,7 +252,7 @@ describe('SyncStatusIndicator（左下角同步指示器）', () => {
 
   it('同步中在弹层里点「暂停同步」才暂停，并收起弹层', async () => {
     const wrapper = mountIndicator()
-    setSyncing()
+    await setSyncing()
     await wrapper.vm.$nextTick()
     await openPopover(wrapper)
 
@@ -229,7 +286,7 @@ describe('SyncStatusIndicator（左下角同步指示器）', () => {
 
   it('暂停优先于同步中：弹层仍显示已暂停，动作走恢复', async () => {
     const wrapper = mountIndicator()
-    setSyncing()
+    await setSyncing()
     H.paused!.value = true
     await wrapper.vm.$nextTick()
     await openPopover(wrapper)
@@ -269,6 +326,8 @@ describe('SyncStatusIndicator（左下角同步指示器）', () => {
     H.statuses!['feed-a'] = { status: 'syncing', version: 0, progress: 0 }
     H.statuses!['feed-b'] = { status: 'syncing', version: 0, progress: 0 }
     await wrapper.vm.$nextTick()
+    // 跨过出现延迟：否则标题还停在「尚未同步」（两处共享同一份压平后的状态）
+    await vi.advanceTimersByTimeAsync(SYNC_PROGRESS_SHOW_DELAY_MS)
     await openPopover(wrapper)
 
     expect(detailLines(wrapper)).toEqual([
@@ -286,11 +345,13 @@ describe('SyncStatusIndicator（左下角同步指示器）', () => {
       '已同步 30%（60 条）'
     ])
 
-    // 两个库都结束 → 成功态：只剩「上次同步」一行，多一行都不许有
+    // 两个库都结束 → 成功态：只剩「上次同步」一行，多一行都不许有。
+    // 要等收尾窗口走完：两处共享同一份压平后的状态，窗口内仍算「这一轮还没结束」。
     const now = new Date().toISOString()
     H.statuses!['feed-a'] = { status: 'idle', version: 1, lastSyncedAt: now }
     H.statuses!['feed-b'] = { status: 'idle', version: 1, lastSyncedAt: now }
     await wrapper.vm.$nextTick()
+    await vi.advanceTimersByTimeAsync(SYNC_PROGRESS_SETTLE_MS)
 
     expect(wrapper.text()).toContain('同步成功')
     expect(detailLines(wrapper)).toEqual(['上次同步：刚刚'])
@@ -298,7 +359,7 @@ describe('SyncStatusIndicator（左下角同步指示器）', () => {
 
   it('本地存储故障：弹层动作是「重置本地缓存」，点了重置完才重新同步', async () => {
     const wrapper = mountIndicator()
-    setSyncing()
+    await setSyncing()
     H.paused!.value = true
     H.storageBroken!.value = '本地缓存写入失败（存储空间不足或数据库已损坏）'
     await wrapper.vm.$nextTick()
@@ -355,5 +416,53 @@ describe('SyncStatusIndicator（左下角同步指示器）', () => {
     H.statuses!['feed-a'] = { status: 'syncing', version: 0, progress: 30, docsWritten: 60 }
     await wrapper.vm.$nextTick()
     expect(detailLines(wrapper)).toContain('已同步 30%（60 条）')
+  })
+
+  /**
+   * 两处一致性：顶部那条线的显隐由 phase 驱动，这里的转圈也必须由 phase 驱动。
+   *
+   * 只看状态名的话，出现延迟那 300ms 里状态名已经是 syncing、线还没出现 ——
+   * 于是「下面在转圈、上面什么都没有」。实测过这种组合，用户读起来就是两处不同步。
+   */
+  describe('与顶部进度条的一致性', () => {
+    beforeEach(() => {
+      vi.useFakeTimers()
+    })
+
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    /**
+     * 延迟期间两处**都不亮**：顶部那条线还没出现，底部也不许说「正在同步」。
+     * 否则就成了「下面在同步、上面什么都没有」—— 实测采到过这种组合。
+     */
+    it('出现延迟期间：顶部那条线还没出现，底部也不提前报「正在同步」', async () => {
+      const wrapper = mountIndicator()
+      setSyncingRaw()
+      await nextTick()
+
+      expect(iconButton(wrapper).attributes('aria-label')).not.toContain('正在同步')
+      expect(iconButton(wrapper).find('i[data-icon]').classes()).not.toContain('animate-spin')
+
+      // 过了出现延迟：两处一起亮起
+      await vi.advanceTimersByTimeAsync(SYNC_PROGRESS_SHOW_DELAY_MS)
+      expect(iconButton(wrapper).attributes('aria-label')).toContain('正在同步')
+      expect(iconButton(wrapper).find('i[data-icon]').classes()).toContain('animate-spin')
+    })
+
+    it('收尾窗口里一直是同一个说法：状态名和转圈都不提前归位', async () => {
+      const wrapper = mountIndicator()
+      await setSyncing()
+      await vi.advanceTimersByTimeAsync(SYNC_PROGRESS_SHOW_DELAY_MS)
+
+      // 这批写完了：瞬时状态变 idle，但这一轮没结束
+      H.statuses!['feed-a'] = { status: 'idle', version: 1, lastSyncedAt: new Date().toISOString() }
+      delete H.statuses!['feed-b']
+      await vi.advanceTimersByTimeAsync(200)
+
+      expect(iconButton(wrapper).attributes('aria-label')).toContain('正在同步')
+      expect(iconButton(wrapper).find('i[data-icon]').classes()).toContain('animate-spin')
+    })
   })
 })

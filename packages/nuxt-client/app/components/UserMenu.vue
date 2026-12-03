@@ -111,9 +111,13 @@ const items = computed<DropdownMenuItem[][]>(() => {
     </span>
   </UButton>
 
+  <!--
+    collapsed 时这一行只有头像，指示器以 absolute 叠在它的右上角 —— 所以这里必须是
+    定位父级（relative）。不加的话角标会相对更外层定位，漂到别处去。
+  -->
   <div
     v-else
-    class="flex w-full items-center gap-1"
+    class="relative flex w-full items-center gap-1"
   >
     <UDropdownMenu
       :items="items"
@@ -197,7 +201,16 @@ const items = computed<DropdownMenuItem[][]>(() => {
       </template>
     </UDropdownMenu>
 
-    <!-- 同步状态指示器：占据原来那个没用的 chevron 的位置，悬停弹出同步详情 -->
-    <SyncStatusIndicator v-if="!collapsed" />
+    <!--
+      同步状态指示器：展开时排在用户菜单右侧，收起时叠在头像右上角（见组件里的 collapsed）。
+      **两种状态都要在**：侧边栏收起后顶部那条全局进度线还在，两处必须始终说同一件事。
+    -->
+    <SyncStatusIndicator
+      v-if="!collapsed"
+    />
+    <SyncStatusIndicator
+      v-else
+      collapsed
+    />
   </div>
 </template>
