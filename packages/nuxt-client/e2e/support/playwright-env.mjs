@@ -70,10 +70,20 @@ function ensureFontsConf() {
   return confPath
 }
 
-/** 本地备用目录里真有 chromium 才算数（目录可能只残留别的东西） */
-function hasLocalChromium() {
+/**
+ * 某个目录里是否真的装着 chromium。
+ *
+ * 不能只看目录存不存在：playwright 会往缓存目录写一个 `.links/`（登记用），
+ * 光凭文件是跑不起来的。本机就踩过：`~/.cache/ms-playwright` 里只有一个 `.links`，
+ * 目录在、浏览器不在，于是「默认缓存已装」这一判据为真，跳过项目内备用目录，
+ * 最后报 Executable doesn't exist（而 README 说这些是自动接好的）。
+ *
+ * 有 headless shell 也算：无头跑测试用它，不一定同时装了完整 chromium。
+ */
+function hasChromiumIn(dir) {
   try {
-    return fs.readdirSync(LOCAL_BROWSERS).some(name => name.startsWith('chromium'))
+    const names = fs.readdirSync(dir)
+    return names.some(name => name.startsWith('chromium') || name.startsWith('chromium_headless_shell'))
   } catch {
     return false
   }
@@ -92,11 +102,12 @@ function defaultBrowserCache() {
 
 /** 接好环境变量；幂等，重复调用无副作用 */
 export function preparePlaywrightEnv() {
-  // 浏览器目录优先级：显式指定 > 默认缓存（playwright install 装的）> 项目内备用
+  // 浏览器目录优先级：显式指定 > 默认缓存（playwright install 装的）> 项目内备用。
+  // 后两者都要求「目录里真有 chromium」，而不是「目录存在」—— 见 hasChromiumIn。
   if (
     !process.env.PLAYWRIGHT_BROWSERS_PATH
-    && !fs.existsSync(defaultBrowserCache())
-    && hasLocalChromium()
+    && !hasChromiumIn(defaultBrowserCache())
+    && hasChromiumIn(LOCAL_BROWSERS)
   ) {
     process.env.PLAYWRIGHT_BROWSERS_PATH = LOCAL_BROWSERS
   }

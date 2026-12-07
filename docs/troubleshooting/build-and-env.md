@@ -51,6 +51,14 @@
   （用一条故意违规的临时文件实测过）。workflow 的 YAML 用 `yaml.safe_load` 解析并断言
   `Lint` 步骤在 `Test` 之前 —— 光看 diff 容易漏掉步骤顺序问题。
 
+## 跑 e2e 报 `Executable doesn't exist at ~/.cache/ms-playwright/...`（README 却说自动接好了）
+
+- **现象**：`pnpm --filter @rssfed/nuxt-client test:e2e` 四个用例全挂在 `launchPersistentContext`，报缺 `chromium_headless_shell-1243`；但 `node_modules/.playwright-browsers` 里明明有这套浏览器，`e2e/README.md` 也写着环境会自动接好。
+- **原因**：`playwright-env.mjs` 判断「默认缓存已装」用的是 `fs.existsSync(defaultBrowserCache())`，只是**目录存在**。而 Playwright 会往缓存目录里写一个 `.links/`（登记用），于是 `~/.cache/ms-playwright` 里哪怕只有一个 `.links`、一个浏览器都没有，这个判据也是真 —— 于是跳过了项目内备用目录，直接用那份空缓存去找可执行文件。
+- **排查手法**：`ls ~/.cache/ms-playwright/`，只有 `.links` 就是命中本条；再对比 `ls node_modules/.playwright-browsers/` 有 `chromium-*`。
+- **解法**：判据改成「目录里真有 chromium」（`hasChromiumIn`：`chromium` 或 `chromium_headless_shell` 开头的目录），默认缓存与项目内备用目录共用同一判据 —— 原先两处各写一份，备用目录那份还漏了 headless shell。
+- **验证**：不带任何环境变量跑 `pnpm exec playwright test e2e/entry-reveal.spec.ts` 能直接启动；`PLAYWRIGHT_BROWSERS_PATH=/custom/path` 时显式值仍被保留（优先级不变）。
+
 ## `git push` 报 `Bad owner or permissions on /etc/ssh/ssh_config.d/...`
 
 - **现象**：SSH 到 GitHub 直接失败，提示该文件属主/权限不对（WSL 里该符号链接属主成了 `nobody:nogroup`）。

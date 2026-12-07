@@ -35,6 +35,7 @@ rg -n '^## ' docs/troubleshooting/                      # 只看标题
 - [未知的 `STORAGE_DRIVER` 静默走了别的后端](build-and-env.md#未知的-storage_driver-静默走了别的后端)
 - [示例配置与真实环境脱节](build-and-env.md#示例配置与真实环境脱节)
 - [`pnpm lint` 一直存在却没人执行，债务静默累积](build-and-env.md#pnpm-lint-一直存在却没人执行债务静默累积)
+- [跑 e2e 报 `Executable doesn't exist at ~/.cache/ms-playwright/...`（README 却说自动接好了）](build-and-env.md#跑-e2e-报-executable-doesnt-exist-at-cachems-playwrightreadme-却说自动接好了)
 - [`git push` 报 `Bad owner or permissions on /etc/ssh/ssh_config.d/...`](build-and-env.md#git-push-报-bad-owner-or-permissions-on-etcsshssh_configd)
 - [dev compose 的服务绑在 `0.0.0.0`，局域网可直连](build-and-env.md#dev-compose-的服务绑在-0000局域网可直连)
 
