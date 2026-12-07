@@ -1258,6 +1258,92 @@ describe('EntryList 关闭详情后回到刚才读的那条', () => {
     expect(rows[0]!.classes()).not.toContain('entry-flash')
   })
 
+  it('用户在定位过程中自己滚（滚轮 / 触屏 / 翻页键）：定位当场让位，不再往回拉，也不闪', async () => {
+    const entries = ['entry-1', 'entry-2'].map(id => makeEntry({ id }))
+    const wrapper = mountList(entries, undefined, 'list')
+    const scroller = wrapper.get('.scroll-area').element as HTMLElement
+    stubRect(scroller, 0, 600)
+    stubScrollable(scroller, 600, 2_000)
+    stubMovingRect(wrapper.get('[data-entry-id="entry-2"]').element, scroller, 900, 96)
+    const frames = controlFrames()
+
+    try {
+      await openThenClose(entries[1]!)
+      frames.steps(3) // 已经在滑（目标 648）
+      expect(scroller.scrollTop).toBeGreaterThan(0)
+
+      // 用户往下滚了一屏：这一步之后程序不能再把位置拽回去
+      scroller.scrollTop = 1_000
+      scroller.dispatchEvent(new Event('wheel'))
+      frames.steps(10)
+      expect(scroller.scrollTop).toBe(1_000)
+
+      // 让位到底：不再纠正、也不闪在别处（用户接手了就由他自己定位）
+      await nextTick()
+      expect(wrapper.get('[data-entry-id="entry-2"]').attributes('data-flash')).toBeUndefined()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('触屏拖动与键盘翻页同样让位（用户的手势 / 按键优先于自动定位）', async () => {
+    for (const trigger of ['touchmove', 'keydown'] as const) {
+      // id 带上触发方式：本文件的 wrappers 不卸载，共享的 modalState 会把关闭广播给它们
+      const entries = ['entry-1', 'entry-2'].map(id => makeEntry({ id: `${trigger}-${id}` }))
+      const wrapper = mountList(entries, undefined, 'list')
+      const scroller = wrapper.get('.scroll-area').element as HTMLElement
+      stubRect(scroller, 0, 600)
+      stubScrollable(scroller, 600, 2_000)
+      stubMovingRect(wrapper.get(`[data-entry-id="${trigger}-entry-2"]`).element, scroller, 900, 96)
+      const frames = controlFrames()
+
+      try {
+        await openThenClose(entries[1]!)
+        frames.steps(3)
+        expect(scroller.scrollTop).toBeGreaterThan(0)
+
+        scroller.scrollTop = 800
+        if (trigger === 'keydown') {
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageDown', bubbles: true }))
+        } else {
+          scroller.dispatchEvent(new Event('touchmove'))
+        }
+        frames.steps(10)
+        expect(scroller.scrollTop).toBe(800)
+      } finally {
+        wrapper.unmount()
+      }
+    }
+  })
+
+  it('输入框里敲空格（或普通字母）不算「用户在滚列表」，定位照常走完', async () => {
+    const entries = ['entry-1', 'entry-2'].map(id => makeEntry({ id }))
+    const wrapper = mountList(entries, undefined, 'list')
+    const scroller = wrapper.get('.scroll-area').element as HTMLElement
+    stubRect(scroller, 0, 600)
+    stubScrollable(scroller, 600, 2_000)
+    stubMovingRect(wrapper.get('[data-entry-id="entry-2"]').element, scroller, 900, 96)
+    const frames = controlFrames()
+
+    try {
+      await openThenClose(entries[1]!)
+      frames.steps(3)
+
+      const input = document.createElement('input')
+      document.body.appendChild(input)
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }))
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }))
+      input.remove()
+
+      frames.steps(60)
+      expect(scroller.scrollTop).toBeCloseTo(648, 1)
+      await nextTick()
+      expect(wrapper.get('[data-entry-id="entry-2"]').attributes('data-flash')).toBe('true')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('表格视图：目标行还没渲染时靠「已渲染行 + 固定行高」外推位置，并滑过去', async () => {
     const entries = ['entry-1', 'entry-2', 'entry-3'].map(id => makeEntry({ id }))
     // 这个桩只渲染第一行（虚拟化把视口外的行摘掉就是这个样子）：目标行只能靠外推

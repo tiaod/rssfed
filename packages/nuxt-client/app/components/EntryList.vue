@@ -486,8 +486,62 @@ const REVEAL_GLIDE_MIN_STEP_PX = 1.5
 const REVEAL_TELEPORT_VIEWPORTS = 1.2
 const REVEAL_TELEPORT_MIN_PX = 320
 
+/**
+ * 认得「用户自己在滚」的输入事件：出现一个，这次定位就整个让出去（不纠正、也不闪）。
+ *
+ * 定位是逐帧直接写 scrollTop 的，和用户同时进行的滚动之间没有任何协商 —— 用户往下滚一屏、
+ * 下一帧又按「朝目标」把位置推回去，两边轮流赢，就是一次定位来回拉扯好几个回合
+ * （现象：关掉详情后用户继续往下翻，列表却一直往「刚才那条」拽他）。让位比抢赢更对：
+ * 用户的手离开之后，列表停在他自己滚到的位置，而不是被程序拽走。
+ *
+ * 滚轮与触屏拖动是主场景（触屏惯性来自同一段手势，touchmove 早就命中过）；
+ * 拖滚动条只会补一串 scroll 事件、没有自己的输入事件，认不出来 —— 那是少数情况，不专门处理。
+ */
+const USER_SCROLL_EVENTS = ['wheel', 'touchstart', 'touchmove'] as const
+
+/**
+ * 键盘也让位，但只认真的会滚动列表的那些键（别把顺手敲的字母当成「用户要接手」）。
+ *
+ * 挂在 window 上而不是滚动容器上：详情刚关掉时焦点通常在条目本身或 body 上，
+ * 按键不一定经过这个容器；而滚动键的意图就是滚当前列表，误判的代价也只是「这次定位不做了」。
+ */
+const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '])
+
+/** 表单控件上的按键是「输入」，不是「滚列表」（空格尤其危险：它多半是在按某个按钮） */
+const KEY_INPUT_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'])
+
 /** 正在跑的定位动画；重开一次定位、或者定位变成不需要滚动时要把它停掉 */
 let stopGliding: (() => void) | null = null
+
+/**
+ * 盯着「用户自己在滚」的输入，一旦出现就调 `interrupt`，返回解绑函数。
+ *
+ * 滚轮 / 触屏挂在滚动容器上（capture）：只看落在这个列表里的操作，别的面板滚动不该打断定位。
+ * 键盘挂 window：详情刚关掉时焦点常在条目或 body 上，按键不一定经过这个容器（见 SCROLL_KEYS）。
+ */
+function watchUserScroll(scroller: HTMLElement, interrupt: () => void): () => void {
+  // 只读不拦：这些事件一律不 preventDefault，用户的手感不能被观测本身改变
+  const options = { passive: true, capture: true } as const
+  for (const type of USER_SCROLL_EVENTS) scroller.addEventListener(type, interrupt, options)
+
+  const onKeydown = (event: KeyboardEvent) => {
+    if (!SCROLL_KEYS.has(event.key)) return
+    const target = event.target
+    if (target instanceof HTMLElement) {
+      if (target.isContentEditable || KEY_INPUT_TAGS.has(target.tagName)) return
+    }
+    interrupt()
+  }
+  window.addEventListener('keydown', onKeydown, true)
+
+  return () => {
+    for (const type of USER_SCROLL_EVENTS) scroller.removeEventListener(type, interrupt, options)
+    window.removeEventListener('keydown', onKeydown, true)
+  }
+}
+
+/** 定位动画的收场：滑到了 / 被用户接手打断了（后者不该再纠正、更不该闪） */
+type GlideOutcome = 'reached' | 'canceled'
 
 onBeforeUnmount(() => {
   clearTimeout(flashTimer)
@@ -504,14 +558,18 @@ onBeforeUnmount(() => {
  * 读的是**实时位置**而不是「旧起点」—— 这样中间那次瞬时校正（内容不动的位移）也能跟着走，
  * 不会被下一帧顶回去。
  */
-function glideScroll(scroller: HTMLElement, readTarget: () => number | null, done: () => void) {
+function glideScroll(
+  scroller: HTMLElement,
+  readTarget: () => number | null,
+  done: (outcome: GlideOutcome) => void
+) {
   stopGliding?.()
 
   const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
   const clamp = (value: number) => Math.min(Math.max(value, 0), max)
   const first = readTarget()
   if (first === null) {
-    done()
+    done('reached')
     return
   }
 
@@ -529,10 +587,28 @@ function glideScroll(scroller: HTMLElement, readTarget: () => number | null, don
   let stalled = 0
   let ticks = 0
 
+  // 先占位再赋真值：stop 与 interrupt 互相要用对方，直接写成两个 const 会撞上暂时性死区
+  let unwatchUserScroll: () => void = () => {}
+
   const stop = () => {
     cancelAnimationFrame(frame)
+    unwatchUserScroll()
     if (stopGliding === stop) stopGliding = null
   }
+
+  /**
+   * 用户上手了：当场停掉，并交代这一轮是「被打断」。
+   *
+   * 必须在这里就停下（而不是等到下一帧才发现位置被改）：下一帧再写一次 scrollTop
+   * 就是和用户抢一帧，来回拉扯正是这么来的。停下之后也不再纠正、不再闪 ——
+   * 用户接手了就由他自己定位，此刻「刚才那条」在哪里已经不重要了。
+   */
+  const interrupt = () => {
+    stop()
+    done('canceled')
+  }
+
+  unwatchUserScroll = watchUserScroll(scroller, interrupt)
 
   const tick = () => {
     const now = performance.now()
@@ -545,7 +621,7 @@ function glideScroll(scroller: HTMLElement, readTarget: () => number | null, don
     if (Math.abs(delta) <= REVEAL_GLIDE_MIN_STEP_PX || now - startedAt > REVEAL_GLIDE_TIMEOUT_MS) {
       if (Math.abs(delta) <= REVEAL_GLIDE_MIN_STEP_PX) scroller.scrollTop = to
       stop()
-      done()
+      done('reached')
       return
     }
     scroller.scrollTop = current + delta * Math.min(1, dt / REVEAL_GLIDE_TAU_MS)
@@ -554,7 +630,7 @@ function glideScroll(scroller: HTMLElement, readTarget: () => number | null, don
     if (ticks > 2 && stalled >= 2) {
       scroller.scrollTop = to
       stop()
-      done()
+      done('reached')
       return
     }
     frame = requestAnimationFrame(tick)
@@ -727,8 +803,11 @@ function revealEntry(id: string): void {
   const token = (revealToken += 1)
   let corrections = 0
 
-  const settle = () => {
+  const settle = (outcome: GlideOutcome) => {
     if (token !== revealToken) return // 又开了一次定位，这一轮作废
+    // 用户自己上手滚了：让位到底 —— 不再纠正，也不闪（此刻列表停在他要看的地方，
+    // 把「刚才读的那条」闪在别处只会再抢一次注意力）
+    if (outcome === 'canceled') return
     const current = revealElement(root, id)
     if (current && isMostlyVisible(current, root)) {
       flashEntry(id)
