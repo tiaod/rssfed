@@ -32,6 +32,28 @@
 - **现象**：`.env.example` 写的是 Garage（`localhost:3900` / `region=garage`），实际 dev 用的是 SeaweedFS（`8333` / `us-east-1`），照示例配连不上。
 - **教训**：示例文件是文档，改环境时容易忘记同步；已把示例对齐到实际在用的服务。
 
+## 单测本地过、CI 超时：测试悄悄连了本机的 Redis
+
+- **现象**：`schedule-concurrency.test.ts` 本机 0.7s 过，GitHub Runner 上稳定
+  `Test timed out in 30000ms`，日志里成片 `connect ECONNREFUSED 127.0.0.1:6379`。
+  更贵的是它挡在 `build-images` 的 `test` 门禁上 —— 连续几次 push 都没构建成功，
+  `deploy/release.env` 的指针停在旧 sha，**线上看起来"没有自动部署"**，而 doco-cd
+  每 3 分钟都正常轮询、正常判成"无变更"。
+- **原因**：调度里那一步会 `enqueueFetchJobFor(fetchQueue, …)`，而 `fetchQueue` 是
+  `workers/index.ts` 顶层的 `new Queue("rss-fetch", { connection })`，连的是真实 Redis。
+  测试 mock 了 `collectScheduleTargets` / `readSchedule` / CouchDB 客户端，**唯独没换掉队列**；
+  `maxRetriesPerRequest: null` 又让它无限重连，于是 `queue.add()` 一直挂着直到 vitest 超时。
+  本机 6379 上正好跑着 dev compose 的 Redis，这个耦合才一直被掩盖。
+- **排查手法**：不要只在 CI 复现，把端口指到空处就够 ——
+  `REDIS_PORT=6399 npx vitest run src/__tests__/schedule-concurrency.test.ts`。
+  同理，判断"某条单测是否偷偷依赖外部服务"最快的办法就是把这个服务的端口改到没人监听的地方。
+- **解法**：在用例里 `vi.doMock("bullmq", …)`，给出只记账的假 `Queue`（`getJob` 返回 null、
+  `add` 记下 jobId）与占位 `Worker`，并断言入队确实被调到 N 次 —— 否则把入队整个 mock 掉后，
+  用例会在一条根本没走通的路径上"通过"。不要改成"给 CI 起一个 Redis service"：
+  `AGENTS.md` 约定 `pnpm test` 不依赖任何外部服务，加了 service 只是把耦合藏进 workflow。
+- **验证**：无 Redis（`REDIS_PORT=6399`）下 55 个文件 / 586 条全绿；把
+  `SCHEDULE_OWNER_CONCURRENCY=1` 设成串行，这条用例仍然失败 —— 说明它没有退化成恒真。
+
 ## `pnpm lint` 一直存在却没人执行，债务静默累积
 
 - **现象**：本地跑 `pnpm lint` 报错，报的还是**早就合并的**文件 —— 实测有 4 处
