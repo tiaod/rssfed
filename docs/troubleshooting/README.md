@@ -17,7 +17,7 @@ rg -n '^## ' docs/troubleshooting/                      # 只看标题
 | [`fetching.md`](fetching.md) | 调度与防重入、限流与退避、SSRF 防护、解析失败与放弃、重定向与 Set-Cookie、403 与人机验证页、编码、图片与出网流量。 |
 | [`security-and-csp.md`](security-and-csp.md) | CSP 下发（Caddy / nuxt-security / nonce）、`unsafe-eval` 让列表变空、链接与地址校验。 |
 | [`reverse-proxy.md`](reverse-proxy.md) | 路径分流、联邦端点 404、图标接口被 `/api/*` 抢走、图标名校验脚本。 |
-| [`frontend.md`](frontend.md) | 阅读弹窗（选中 / 关闭）、iframe 排版、同步进度条的形态与闪烁、顶部与左下角状态不一致、同步提示条的残留与卡顿。 |
+| [`frontend.md`](frontend.md) | 阅读弹窗（选中 / 关闭 / 翻页浮钮位置）、iframe 排版、同步进度条的形态与闪烁、顶部与左下角状态不一致、同步提示条的残留与卡顿。 |
 | [`pwa-and-offline.md`](pwa-and-offline.md) | 断网打不开、新版本不生效、离线数据为空、装到手机与图标。 |
 | [`database-and-storage.md`](database-and-storage.md) | `drizzle-kit push` 的破坏性行为、表结构没生效、S3 桶。 |
 | [`deployment.md`](deployment.md) | 服务器网络与内存、migrate 退出码 0 但没生效、整站 502 的事故链。 |
@@ -103,6 +103,7 @@ CSP 下发（Caddy / nuxt-security / nonce）、`unsafe-eval` 让列表变空、
 - [条目弹窗里的正文无法用鼠标选中](frontend.md#条目弹窗里的正文无法用鼠标选中)
 - [阅读视频类订阅源时，嵌入的视频比屏幕还宽（整页横向滚动）](frontend.md#阅读视频类订阅源时嵌入的视频比屏幕还宽整页横向滚动)
 - [视频播放器在正文里只有一条缝（高度 150px）或缩在左边一小块](frontend.md#视频播放器在正文里只有一条缝高度-150px或缩在左边一小块)
+- [电脑端条目弹窗的「上一篇」浮钮横在正文中间（右侧那个看着正常）](frontend.md#电脑端条目弹窗的上一篇浮钮横在正文中间右侧那个看着正常)
 - [弹窗里点过正文之后，点遮罩（弹窗外）要关两次](frontend.md#弹窗里点过正文之后点遮罩弹窗外要关两次)
 - [同步成功后，同步弹层里还挂着几行「已同步 0%」](frontend.md#同步成功后同步弹层里还挂着几行已同步-0)
 - [同步了几百条之后，点提示条的「查看」要卡几秒](frontend.md#同步了几百条之后点提示条的查看要卡几秒)

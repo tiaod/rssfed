@@ -241,6 +241,41 @@ describe('EntryDetailModal', () => {
     expect(wrapper.find('.entry-detail').exists()).toBe(true)
   })
 
+  /*
+   * 居中档必须带上居中标记类，且**不能**再让主题用 `-translate-x-1/2 -translate-y-1/2` 居中。
+   *
+   * 主题那套居中法产生的是 CSS `translate`，它会让卡片成为其中 position:fixed 后代的包含块 ——
+   * 电脑端翻页浮钮正是卡片里的 fixed 元素，于是从「相对视口」变成「相对卡片」，
+   * 左侧浮钮曾因此横在正文中央（右侧碰巧看着正常，所以只在左边显形）。
+   * 真正的覆盖规则在组件的 <style> 里（.entry-modal-centered），这里钉住的是「标记类挂上去了」。
+   */
+  it('居中弹窗给内容加居中标记类（翻页浮钮要靠它脱离 translate 的包含块）', async () => {
+    g.isOpen.value = true
+    g.currentEntry.value = makeEntry(1)
+    g.entries.value = [makeEntry(1)]
+
+    const wrapper = mount(EntryDetailModal, { global: { stubs: STUBS } })
+    await flushPromises()
+
+    const ui = wrapper.findComponent({ name: 'UModal' }).props('ui') as { content: string }
+    expect(ui.content).toContain('entry-modal-centered')
+    // 居中档的宽度档位仍然生效（设置里选的那一档不能被这次的类改动挤掉）
+    expect(ui.content).toContain('sm:max-w-6xl')
+  })
+
+  it('全屏档不再加居中标记类（它铺满视口，没有居中这回事）', async () => {
+    g.isOpen.value = true
+    g.currentEntry.value = makeEntry(1)
+    g.entries.value = [makeEntry(1)]
+    modalSize = 'fullscreen'
+    fixedBars = true
+
+    const wrapper = await mountFullscreenModal()
+
+    const ui = wrapper.findComponent({ name: 'UModal' }).props('ui') as { content: string }
+    expect(ui.content).not.toContain('entry-modal-centered')
+  })
+
   it('全文未到位时正文区显示骨架屏，不把只有标题的投影当正文上屏', async () => {
     g.isOpen.value = true
     g.currentEntry.value = makeEntry(2)

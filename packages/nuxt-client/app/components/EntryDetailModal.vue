@@ -529,16 +529,26 @@ const MODAL_CONTENT_CLASS = 'entry-detail-modal-content'
 // 三条分支的 header 都用这一串，改一处三档一起变。
 const MODAL_HEADER_CLASS = 'shrink-0 min-h-11 py-2 px-4 sm:px-6'
 
+/**
+ * 居中档的标记类：真正的居中规则在文件末尾的非 scoped <style> 里（见那里的注释）。
+ *
+ * 为什么不直接写 Tailwind 工具类：主题给居中弹窗的居中方式是
+ * `top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2`，由 UModal 加在同一个元素上。
+ * 我们要盖掉其中的 top/left/translate 三项，而工具类之间谁赢只取决于 Tailwind 的排序、
+ * 与 class 属性的书写顺序无关 —— 实测 `translate-none` 就盖不掉 `-translate-x-1/2`。
+ * 用「两个类」的 CSS 规则（0,2,0）压过主题的单类（0,1,0）才是确定的，不靠排序运气。
+ */
+const CENTERED_CONTENT_CLASS = 'entry-modal-centered'
+
 const modalUi = computed(() => {
   if (!isFullscreen.value) {
-    // 高度仍跟着内容走：短文章卡片就矮（UModal 的 scrollable=false 变体给了居中和
-    // max-h-[calc(100dvh-2rem)]，长文章到顶后由 body 内部滚动），所以别在这里写 h-dvh。
+    // 高度仍跟着内容走：短文章卡片就矮（长文章到顶后由 body 内部滚动），所以别在这里写 h-dvh。
     //
     // max-h 要覆盖主题默认的 sm:max-h-[calc(100dvh-4rem)]（上下各留 32px）：ui 覆盖只合并、
     // 同属性后写的类赢，所以把 sm: 那一档也一起写成 1.5rem。桌面上那圈留白是纯装饰，
     // 正文能多出一整行高度更划算；手机上 UModal 本来就是 max-h-[calc(100dvh-2rem)]，不用管。
     return {
-      content: `${MODAL_CONTENT_CLASS} ${settings.value.entryModalSize} max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-1.5rem)] flex flex-col`,
+      content: `${MODAL_CONTENT_CLASS} ${CENTERED_CONTENT_CLASS} ${settings.value.entryModalSize} max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-1.5rem)] flex flex-col`,
       header: MODAL_HEADER_CLASS,
       // body 基础类自带 flex-1 与 p-4 sm:p-6（这里的正文靠它留边，别再像全屏档那样清成 p-0）；
       // 补 min-h-0（否则子项按内容撑高、overflow 不生效）与 overflow-y-auto，长文到顶后在此内滚
@@ -562,11 +572,14 @@ const modalUi = computed(() => {
 //
 // 浮钮原先固定贴屏幕两端：桌面窗口越宽、弹窗越窄（如 sm:max-w-6xl），
 // 按钮离弹窗边缘就越远，鼠标要长距离移动才点得到。
-// 这里量弹窗内容的布局几何，把浮钮摆到弹窗左右边缘外侧；正文落地后几何还会变，见 observeContent。
+// 这里量弹窗内容在视口中的真实位置，把浮钮摆到弹窗左右边缘外侧；正文落地后几何还会变，见 observeContent。
 //
-// 用 offsetLeft/offsetWidth 而不是 getBoundingClientRect：入场动画是 scale(.95→1)，
-// 缩放会污染 rect 的读数，而布局盒尺寸不受 transform 影响，因此不必等动画结束再对齐。
-// offsetParent 是铺满视口的遮罩层，故 offsetLeft 即内容在视口中的横坐标。
+// 用 getBoundingClientRect 而不是 offsetLeft：offsetLeft 不含任何 translate/transform 的位移，
+// 给的是未平移的布局位置。居中档现在已不再用 translate 居中（见 style 里的 .entry-modal-centered），
+// 两者是一致的；但 rect 读的是「最终画在哪儿」，不依赖居中的实现方式，
+// 将来主题换了居中法也不会再悄悄错位 —— 之前正是 offsetLeft 碰上 translate 才把左钮量到正文中央。
+//
+// rect 会被入场动画的 scale(.95→1) 污染（次像素级的偏差），所以动画结束后再重量一次，见 revealNav。
 // 全屏档弹窗铺满视口，直接退化为贴屏幕两侧的最小留白（与旧行为一致）。
 const NAV_BUTTON_SPAN = 52 // 浮钮边长(40) + 浮钮与弹窗边缘的间距(12)
 const NAV_EDGE_MIN = 12 // 浮钮到屏幕边缘的最小留白（全屏或窗口过窄时的兜底）
@@ -593,14 +606,13 @@ function syncNavInset(retry = 0) {
     if (retry < 20) navSyncRaf = requestAnimationFrame(() => syncNavInset(retry + 1))
     return
   }
-  const left = content.offsetLeft
-  const right = left + content.offsetWidth
+  const rect = content.getBoundingClientRect()
   // 弹窗两侧各留出「按钮 + 间距」；窗口太窄时空间不足，退化为贴屏幕边缘。
   // 此时浮钮会轻微压住弹窗边缘，但总比被挤出屏幕点不到强。
-  navInset.left = Math.max(NAV_EDGE_MIN, Math.round(left - NAV_BUTTON_SPAN))
+  navInset.left = Math.max(NAV_EDGE_MIN, Math.round(rect.left - NAV_BUTTON_SPAN))
   navInset.right = Math.max(
     NAV_EDGE_MIN,
-    Math.round(document.documentElement.clientWidth - right - NAV_BUTTON_SPAN)
+    Math.round(document.documentElement.clientWidth - rect.right - NAV_BUTTON_SPAN)
   )
   observeContent(content)
 }
@@ -646,6 +658,9 @@ function resetNavInset() {
  * 位置会瞬时跑偏，所以先不渲染，等 after:enter 再显示。
  * 万一该事件没来（例如动画被跳过）则由定时器兜底，避免浮钮一直不出现。
  * 监听名必须写成 @after:enter：UModal 抛的是带冒号的 after:enter，写成 @after-enter 收不到。
+ *
+ * 显示的同时重量一次落点：syncNavInset 读的是 getBoundingClientRect，而打开那一刻入场缩放还在
+ * （scale .95 会让 rect 比实际小 5%），量出来的落点会偏。以动画结束后这一次为准。
  */
 const navRevealed = ref(false)
 let navRevealTimer = 0
@@ -653,6 +668,7 @@ let navRevealTimer = 0
 function revealNav() {
   clearTimeout(navRevealTimer)
   navRevealed.value = true
+  syncNavInset()
 }
 
 // 打开/关闭、弹窗宽度设置变化时重新对齐；窗口尺寸变化走 resize 监听。
@@ -940,6 +956,33 @@ const modalTitle = computed(() => active.value?.feed?.title || active.value?.tit
 
 <!-- swiper 输出的节点不在内层作用域内，需要全局样式：把三槽撑满高度，正文在各自槽内纵向滚动 -->
 <style>
+/*
+  居中弹窗的居中方式（桌面非全屏档）。
+
+  主题的居中法 `top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2` 有两个副作用，
+  都出在同一件事上：它产生了 translate。
+
+  1. translate（和 transform 一样）会让卡片成为其内 position: fixed 后代的包含块。翻页浮钮正是
+     卡片里的 fixed 元素（见模板里「必须挂在弹窗内容里」那段注释），于是不再相对视口定位，
+     left/right 变成「相对卡片左右边缘」—— 右侧碰巧落在卡片右缘外 12px 看着没问题，
+     左侧直接横在正文中央。
+  2. 卡片同时带 overflow-hidden（长文在内滚），浮钮即便算对了坐标，摆到卡片外侧也会被裁掉、点不到。
+
+  改成 inset-0 + margin:auto 居中：不产生任何 translate/transform，浮钮恢复相对视口定位，
+  也能露在卡片外面被点到。height:fit-content 不能省 —— 只有 inset-0 会让卡片撑满视口，
+  短文章就成了一整屏。
+
+  用「两个类」提高特异性压过主题的单类规则：工具类之间谁赢取决于 Tailwind 的排序而不是
+  class 的书写顺序（实测加 translate-none 盖不掉），靠后者不可靠。
+  只作用于居中档：全屏档本来就没有这组类，不需要也不该被覆盖。
+*/
+.entry-detail-modal-content.entry-modal-centered {
+  inset: 0;
+  margin: auto;
+  height: fit-content;
+  translate: none;
+}
+
 .article-swiper .swiper,
 .article-swiper .swiper-wrapper {
   height: 100%;

@@ -35,6 +35,19 @@
 - **另一处顺带的坑**：Ghost 导出的 iframe 带 `position: absolute; top: 0; left: 0`，高度靠源站脚本写到外层 `figure` 上。那套脚本在阅读器里不存在，`figure` 高度塌成 0，一部里嵌三四个视频时全叠在正文同一位置。`applyResponsiveIframeSizing` 强制 `position: static !important` 把它按回行内。
 - **验证**：`app/__tests__/utils/iframeSizing.test.ts` 的「播放器没有声明高度时补 16:9」一组（无高度补 16:9、640×360 铺满、竖版不铺满、定高音频条不动、绝对定位被清掉）。真实浏览器里量过（1264 视口、正文可用宽 1104）：IT 之家那篇从 `1104×150` 变成 `1104×621`；Coding Horror 那篇四个嵌入从叠在 `y=120` 变成依次排开、各 `1104×621`；390 视口下 `documentElement.scrollWidth` 仍等于视口宽。
 
+## 电脑端条目弹窗的「上一篇」浮钮横在正文中间（右侧那个看着正常）
+
+- **现象**：桌面打开条目弹窗，右边缘的「下一篇」浮钮好好地贴在卡片外侧 12px，左边缘那个却跑到了正文中央，压着第一张配图；两个按钮本身都点得动（左钮位置错了但没坏）。窗口越宽偏得越多。
+- **原因**：两个独立问题叠在一起，都出在「居中弹窗是怎么居中的」这一件事上。
+  1. **定位基准错了**。左侧浮钮在窗口左半边 `x=636`、卡片实际左缘是 `56`，差的是半个卡宽 —— 正是 `translate: -50%` 的量。非 `scrollable` 的居中弹窗由主题用 `top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2` 居中，而 **Tailwind v4 把这两个类编译成 CSS 的 `translate` 属性**（不是 `transform`）。`translate` 和 `transform` 一样会让元素成为其内 `position: fixed` 后代的包含块 —— 浮钮正是卡片里的 `fixed` 元素，于是从「相对视口」变成「相对卡片」：`right: 12px` 相对卡片右缘恰好落在正确位置（所以右边看不出来），`left` 那一侧就全错了。
+  2. **测量方式也跟着失效**。落点用的是 `offsetLeft`，这是布局位置、**不含** `translate` 的位移（量到 632，真实视觉左边 56）。即便定位基准是对的，量出来的落点也会偏半个卡宽。
+- **排查手法**：`getComputedStyle(content).translate` 读到 `-50% -50%`、而 `getBoundingClientRect().x` 与 `offsetLeft` 差半个卡宽，即命中本条。再量浮钮：`[aria-label="上一篇"]` 的 `x` 与卡片 `getBoundingClientRect().left` 相差约半个卡宽。
+- **解法**：居中档改成不产生 `translate` 的居中方式 —— `.entry-detail-modal-content.entry-modal-centered { inset: 0; margin: auto; height: fit-content; translate: none }`（规则在 `EntryDetailModal.vue` 末尾的非 scoped `<style>` 里，标记类由 `modalUi` 的 `CENTERED_CONTENT_CLASS` 加到内容上），落点改用 `getBoundingClientRect`。
+  - **`height: fit-content` 不能省**：只写 `inset-0` 会让卡片撑满视口，短文章变成一整屏。垂直居中由 `margin: auto` 负责，长文短文都居中。
+  - **不能只加 `translate-none` 工具类**：工具类之间谁赢只取决于 Tailwind 的排序，与 class 属性书写顺序无关 —— 实测 `translate-none` 盖不掉 `-translate-x-1/2`。所以用「两个类」的规则（特异性 0,2,0）压过主题的单类（0,1,0）。
+  - **浮钮不能挪到卡片外再靠 `overflow-hidden` 兜**：卡片本身带 `overflow: hidden`（长文在内滚），浮钮搬到卡片外侧会被裁掉、`elementFromPoint` 也打不中。
+- **验证**：`EntryDetailModal.test.ts` 的「居中弹窗给内容加居中标记类」与「全屏档不再加居中标记类」两条（去掉标记类会红）。真实浏览器实测（Chromium）——1264 视口两边各 44px（按钮 40 + 间距 12 / 4 的兜底），1600 视口两边各 52px，1100 / 1024 / 900 视口退化为贴屏幕 12px 且两边对称；卡片水平与垂直都居中，短卡片（`max-height: 240px`）同样居中；全屏档仍铺满视口、按钮贴两侧 12px（没被这次改动影响）。
+
 ## 弹窗里点过正文之后，点遮罩（弹窗外）要关两次
 
 - **现象**：打开条目弹窗、先在正文里点一下，再点弹窗外侧**不会关闭**；再点一次才关。没点过正文时行为正常。
