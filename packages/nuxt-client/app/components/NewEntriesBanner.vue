@@ -8,7 +8,8 @@
  * 形态用 Nuxt UI 的 USeparator（中间插槽）：一条分隔线把「还没看的新内容」和下面的列表
  * 划开，中间放条数和操作按钮——条数在左、按钮在右，比整块横幅轻得多。
  *
- * 高度压到最紧：没有底部内边距，与导航栏之间也只留 mt-2 / sm:mt-3。常驻形态下它固定在
+ * 高度压到最紧：没有底部内边距，与导航栏之间也只留一点（常驻 mt-1.5 / sm:mt-2，浮层
+ * pt-1 / sm:pt-1.5）—— 文字上方那一圈空白全是从这条缝里来的，多 8px 就看得出来。常驻形态下它固定在
  * 列表上方，多占的每一像素都在挤内容；线下面到第一张卡片的间距由列表自己的 paddingStart 提供。
  *
  * 出现 / 消失不做 v-if 直接增删节点：外层容器在 `grid-template-rows` 的 0fr 与 1fr 之间
@@ -124,12 +125,12 @@ function handleApply(event?: MouseEvent) {
           'absolute inset-x-0 top-0 z-20 bg-[var(--ui-bg)]/90 px-4 sm:px-6',
           // 收起时高度必须真正归零，并且不能拦住下面对列表的点击：
           // 浮层盖在内容上，残留的 pt 会一直占着顶部一条、吃掉那一带的点击
-          expanded ? 'pt-2 sm:pt-3' : 'pointer-events-none pt-0'
+          expanded ? 'pt-1 sm:pt-1.5' : 'pointer-events-none pt-0'
         ]
         : 'relative',
       expanded ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0',
       // 常驻形态展开时才留上边距；浮层形态贴住滚动区顶部，外边距由自己的 pt 承担
-      expanded && !props.floating ? 'mt-2 sm:mt-3' : ''
+      expanded && !props.floating ? 'mt-1.5 sm:mt-2' : ''
     ]"
     :inert="expanded ? undefined : true"
     :aria-hidden="expanded ? undefined : 'true'"

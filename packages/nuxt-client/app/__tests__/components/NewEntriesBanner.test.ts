@@ -95,13 +95,13 @@ describe('NewEntriesBanner', () => {
     expect(wrapper!.find('.view-btn').text()).toBe('查看')
   })
 
-  it('高度压到最紧：不留底部内边距，与导航栏的间距也只有 mt-2 / sm:mt-3', () => {
+  it('高度压到最紧：不留底部内边距，与导航栏的间距也只有 mt-1.5 / sm:mt-2', () => {
     mountBanner(3)
 
     const separator = wrapper!.findComponent({ name: 'USeparator' })
     expect(separator.classes()).not.toContain('pb-3')
-    expect(bannerEl().className).toContain('mt-2')
-    expect(bannerEl().className).toContain('sm:mt-3')
+    expect(bannerEl().className).toContain('mt-1.5')
+    expect(bannerEl().className).toContain('sm:mt-2')
     expect(bannerEl().className).not.toContain('mt-4')
   })
 
