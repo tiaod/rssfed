@@ -9,8 +9,12 @@
  * 划开，中间放条数和操作按钮——条数在左、按钮在右，比整块横幅轻得多。
  *
  * 高度压到最紧：没有底部内边距，与导航栏之间也只留一点（常驻 mt-1.5 / sm:mt-2，浮层
- * pt-1 / sm:pt-1.5）—— 文字上方那一圈空白全是从这条缝里来的，多 8px 就看得出来。常驻形态下它固定在
- * 列表上方，多占的每一像素都在挤内容；线下面到第一张卡片的间距由列表自己的 paddingStart 提供。
+ * pt-1 / sm:pt-1.5）—— 文字上方那一圈空白全是从这条缝里来的，多 8px 就看得出来。
+ * 常驻形态下它固定在列表上方，多占的每一像素都在挤内容；线下面到第一张卡片的间距由
+ * 列表自己的 paddingStart 提供。
+ *
+ * 条数不是硬切的：`count` 是每批落库就涨一次的分批数字，直接插进文案就成了 10 → 20 的
+ * 跳变。显示值交给 useAnimatedNumber 数上去（从 0 起步、往回归零时不数，理由见该 composable）。
  *
  * 出现 / 消失不做 v-if 直接增删节点：外层容器在 `grid-template-rows` 的 0fr 与 1fr 之间
  * 过渡，高度连续变化，常驻形态下的列表就跟着整体平移，而不是"啪"地跳一下。
@@ -41,6 +45,7 @@
  * 浮层形态下这条带子正好抹掉「内容从提示条下面钻过去」的硬边。
  */
 import { computed } from 'vue'
+import { useAnimatedNumber } from '~/composables/useAnimatedNumber'
 
 const props = withDefaults(
   defineProps<{
@@ -90,10 +95,15 @@ const expanded = computed(() => props.loading || (props.count > 0 && props.visib
 /**
  * 左侧文案：平时报条数；只在「加载中且已经没条数可报」时改成进度话术。
  * 不在加载时一律写「正在加载」—— 条数本身仍是有用的信息，而按钮上的转圈已经说明在忙了。
+ *
+ * 条数走 useAnimatedNumber：同步按键落库，10 → 20 这样硬切看不出中间有过程。加载态下不数，
+ * 那会儿文案本来就换成了「正在载入」。
  */
+const displayCount = useAnimatedNumber(() => props.count, { disabled: () => props.loading })
+
 const label = computed(() => {
   if (props.loading && props.count === 0) return '正在载入'
-  return `已同步 ${props.count} 条`
+  return `已同步 ${displayCount.value} 条`
 })
 
 /**
@@ -142,7 +152,8 @@ function handleApply(event?: MouseEvent) {
             name="i-lucide-arrow-up"
             class="size-3.5 text-primary"
           />
-          <span class="text-sm text-primary">
+          <!-- tabular-nums：数字每帧都在变，等宽数字才不会让「查看」按钮左右抖 -->
+          <span class="text-sm tabular-nums text-primary">
             {{ label }}
           </span>
           <UButton

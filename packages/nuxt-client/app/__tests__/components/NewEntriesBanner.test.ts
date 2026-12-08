@@ -1,6 +1,6 @@
-import { describe, it, expect, afterEach } from 'vitest'
+import { describe, it, expect, afterEach, vi } from 'vitest'
 import { mount, type VueWrapper } from '@vue/test-utils'
-import { defineComponent } from 'vue'
+import { defineComponent, nextTick } from 'vue'
 import NewEntriesBanner from '../../components/NewEntriesBanner.vue'
 
 /**
@@ -151,6 +151,61 @@ describe('NewEntriesBanner', () => {
     await wrapper!.setProps({ count: 5 })
     expect(wrapper!.text()).toContain('已同步 5 条')
     expect(bannerEl().className).toContain('grid-rows-[1fr]')
+  })
+
+  /**
+   * 条数是从 10 → 20 那样硬切的（同步按键落库），所以显示值交给 useAnimatedNumber 数上去。
+   * 组件这一层的责任只有两条：文案读的是**动画后的值**，数字用等宽字形（每帧都在变，
+   * 不等宽的话「查看」按钮会跟着左右抖）。
+   */
+  it('条数涨上去是数着走的，不是一步跳到位', async () => {
+    const pending = new Map<number, FrameRequestCallback>()
+    let next = 1
+    vi.useFakeTimers({ toFake: ['performance'] })
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      pending.set(next, cb)
+      return next++
+    })
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => pending.delete(id))
+    const step = () => {
+      const entry = pending.entries().next()
+      if (entry.done) return
+      const [id, cb] = entry.value
+      pending.delete(id)
+      vi.advanceTimersByTime(16)
+      cb(performance.now())
+    }
+
+    try {
+      mountBanner(10)
+      expect(wrapper!.text()).toContain('已同步 10 条')
+
+      await wrapper!.setProps({ count: 30 })
+      step()
+      // 帧里改的是 ref，DOM 还要等 Vue 的渲染队列刷一次
+      await nextTick()
+
+      // 第一帧已经在走，但还没到 30
+      const shown = Number(wrapper!.text().match(/已同步 (\d+) 条/)![1])
+      expect(shown).toBeGreaterThan(10)
+      expect(shown).toBeLessThan(30)
+
+      for (let i = 0; i < 40; i++) {
+        step()
+        await nextTick()
+      }
+      expect(wrapper!.text()).toContain('已同步 30 条')
+    } finally {
+      vi.unstubAllGlobals()
+      vi.useRealTimers()
+    }
+  })
+
+  it('数字用等宽字形：每帧都在变，不让后面的按钮跟着左右抖', () => {
+    mountBanner(3)
+
+    const span = [...bannerEl().querySelectorAll('span')].find(s => s.textContent.includes('已同步'))
+    expect(span!.className).toContain('tabular-nums')
   })
 
   it('不传 visible 时默认可见（时间线 / 分类页 / Bot 产出页只传 count）', () => {
