@@ -22,6 +22,7 @@
     "@shikijs/engine-javascript": "^4.4.3",
     "@shikijs/langs": "^4.4.3",
     "@shikijs/themes": "^4.4.3",
+    "@vueuse/core": "^14.4.0",
     "@vueuse/nuxt": "^14.4.0",
     "better-auth": "^1.7.2",
     "dayjs": "^1.11.23",

@@ -161,7 +161,8 @@ describe('NewEntriesBanner', () => {
   it('条数涨上去是数着走的，不是一步跳到位', async () => {
     const pending = new Map<number, FrameRequestCallback>()
     let next = 1
-    vi.useFakeTimers({ toFake: ['performance'] })
+    // Date 必须一起假：useTransition 用 Date.now() 算进度，只假 performance 的话进度永远为 0
+    vi.useFakeTimers({ toFake: ['performance', 'Date'] })
     vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
       pending.set(next, cb)
       return next++
@@ -173,7 +174,7 @@ describe('NewEntriesBanner', () => {
       const [id, cb] = entry.value
       pending.delete(id)
       vi.advanceTimersByTime(16)
-      cb(performance.now())
+      cb(Date.now())
     }
 
     try {

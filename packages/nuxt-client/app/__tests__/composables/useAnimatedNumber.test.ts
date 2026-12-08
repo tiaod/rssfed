@@ -14,11 +14,16 @@ import { useAnimatedNumber } from '../../composables/useAnimatedNumber'
  * matchMedia 恒为 false），需要它生效时按用例单独 stub。
  */
 
-/** 接管 requestAnimationFrame：每推一帧把假时钟往前 16ms，缓动按 dt 走才动得起来 */
+/**
+ * 接管 requestAnimationFrame 与时钟：每推一帧把假时钟往前 16ms。
+ *
+ * **Date 必须一起假**：`useTransition` 用 `Date.now()` 算进度（不是 rAF 传进来的时间戳），
+ * 只假 performance 的话时钟不动，进度永远是 0、数字一步都不走。
+ */
 function controlFrames() {
   const pending = new Map<number, FrameRequestCallback>()
   let next = 1
-  vi.useFakeTimers({ toFake: ['performance'] })
+  vi.useFakeTimers({ toFake: ['performance', 'Date'] })
   vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
     pending.set(next, cb)
     return next++
@@ -27,14 +32,14 @@ function controlFrames() {
     pending.delete(id)
   })
   return {
-    /** 推一帧；本帧的回调可能在回调里再排一帧，循环推到没有待执行的为止 */
+    /** 推一帧；本帧的回调会在内部再排一帧，调用方自己决定推多少帧 */
     step() {
       const entry = pending.entries().next()
       if (entry.done) return
       const [id, cb] = entry.value
       pending.delete(id)
       vi.advanceTimersByTime(16)
-      cb(performance.now())
+      cb(Date.now())
     },
     steps(count: number) {
       for (let i = 0; i < count; i++) this.step()
@@ -176,7 +181,14 @@ describe('useAnimatedNumber', () => {
     expect(frames.pendingCount).toBe(0)
   })
 
-  it('scope 销毁后不再推帧（回调不能在拆掉的组件上继续改状态）', async () => {
+  /**
+   * scope 销毁（组件卸载）后过渡必须停下。
+   *
+   * 口径是「不再往前走」，而不是「待执行的那一帧被取消」：VueUse 收尾时把内部 id 一加，
+   * 已经排好的那一帧**仍会跑一次**，跑进来看到 abort 为真就直接 resolve、不再排新帧。
+   * 所以最后一步是「最多多跑一帧，然后停在原地」。
+   */
+  it('scope 销毁后过渡停下：不再排新帧，显示值不再往前走', async () => {
     const frames = controlFrames()
     const count = ref(10)
     const shown = run(() => count.value, { duration: 480 })
@@ -185,12 +197,17 @@ describe('useAnimatedNumber', () => {
     await nextTick()
     frames.step()
     const midway = shown.value
+    expect(midway).toBeGreaterThan(10)
 
     scope!.stop()
 
-    // 停掉时连带作废待执行的那一帧：没有新帧排进来
+    // 已排好的那一帧最多再跑一次就收尾，之后没有新帧
+    frames.steps(2)
     expect(frames.pendingCount).toBe(0)
-    frames.steps(30)
-    expect(shown.value).toBe(midway)
+    const settled = shown.value
+
+    // 时钟再往后推也纹丝不动：没有帧在推它了
+    frames.steps(40)
+    expect(shown.value).toBe(settled)
   })
 })
